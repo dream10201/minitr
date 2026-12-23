@@ -207,6 +207,10 @@ impl Trigger {
         (!modifiers.is_empty() || key.is_function_key()).then_some(Self::Chord(modifiers, key))
     }
 
+    pub fn is_ctrl_chord(self, vk: u16) -> bool {
+        matches!(self, Self::Chord(Modifiers { ctrl: true, alt: false, shift: false, win: false }, key) if key.vk() == vk)
+    }
+
     pub fn label(&self) -> String {
         match self {
             Self::Chord(modifiers, key) => {
@@ -262,7 +266,7 @@ impl FromStr for Trigger {
                 _ => return Err(()),
             }
         }
-        key.map(|key| Self::Chord(modifiers, key)).ok_or(())
+        Self::chord(modifiers, key.ok_or(())?).ok_or(())
     }
 }
 
@@ -290,15 +294,12 @@ impl Modifier {
     }
 }
 
-/// Recognizes a lone modifier tapped twice. A tap used as part of a chord does not
-/// count, and a third tap does not fire again.
 pub struct DoubleTap {
     modifier: Modifier,
     interval_ms: u32,
-    held: bool,
-    chorded: bool,
-    fired: bool,
-    armed_at: Option<u32>,
+    pressed: [u64; 4],
+    started: Option<u32>,
+    released: Option<u32>,
 }
 
 impl DoubleTap {
@@ -306,41 +307,43 @@ impl DoubleTap {
         Self {
             modifier,
             interval_ms,
-            held: false,
-            chorded: false,
-            fired: false,
-            armed_at: None,
+            pressed: [0; 4],
+            started: None,
+            released: None,
         }
     }
 
-    pub fn held(&self) -> bool {
-        self.held
-    }
-
-    /// Feeds one key event (`time` in milliseconds); returns whether the trigger fires.
     pub fn key(&mut self, vk: u32, down: bool, time: u32) -> bool {
-        if !self.modifier.matches_vk(vk) {
-            if down {
-                self.chorded = true;
-                self.armed_at = None;
+        let first = self.pressed == [0; 4];
+        let Some(word) = self.pressed.get_mut(vk as usize / 64) else {
+            return false;
+        };
+        let mask = 1 << (vk % 64);
+        if (*word & mask != 0) == down {
+            return false;
+        }
+        *word ^= mask;
+        if down {
+            if first && self.modifier.matches_vk(vk) {
+                self.started = Some(time);
+            } else {
+                self.started = None;
+                self.released = None;
             }
             return false;
         }
-        if !down {
-            self.held = false;
-            self.armed_at = (!self.fired && !self.chorded).then_some(time);
-            self.fired = false;
+        let Some(start) = self.started.take() else {
+            return false;
+        };
+        let previous = self.released.take();
+        if time.wrapping_sub(start) > self.interval_ms {
             return false;
         }
-        if std::mem::replace(&mut self.held, true) {
-            return false;
+        if previous.is_some_and(|at| start.wrapping_sub(at) <= self.interval_ms) {
+            return true;
         }
-        self.chorded = false;
-        self.fired = self
-            .armed_at
-            .take()
-            .is_some_and(|at| time.wrapping_sub(at) <= self.interval_ms);
-        self.fired
+        self.released = Some(time);
+        false
     }
 }
 
@@ -418,7 +421,7 @@ mod tests {
 
     #[test]
     fn rejects_garbage() {
-        for text in ["", "Alt", "Alt+Q+W", "Alt+NoSuchKey", "F25"] {
+        for text in ["", "Q", "Space", "Alt", "Alt+Q+W", "Alt+NoSuchKey", "F25"] {
             assert!(text.parse::<Trigger>().is_err(), "{text}");
         }
     }
@@ -428,6 +431,19 @@ mod tests {
         let none = Modifiers::default();
         assert!(Trigger::chord(none, Key::parse("Q").unwrap()).is_none());
         assert!(Trigger::chord(none, Key::parse("F8").unwrap()).is_some());
+    }
+
+    #[test]
+    fn copy_shortcuts_cannot_trigger_themselves() {
+        assert!("Ctrl+C".parse::<Trigger>().unwrap().is_ctrl_chord(0x43));
+        assert!(
+            "Ctrl+Insert"
+                .parse::<Trigger>()
+                .unwrap()
+                .is_ctrl_chord(0x2D)
+        );
+        assert!(!"Ctrl+Alt+C".parse::<Trigger>().unwrap().is_ctrl_chord(0x43));
+        assert!(!"CtrlDouble".parse::<Trigger>().unwrap().is_ctrl_chord(0x43));
     }
 
     #[test]
@@ -447,25 +463,59 @@ mod tests {
         assert!(!tap.key(ctrl, true, 0));
         assert!(!tap.key(ctrl, true, 30));
         assert!(!tap.key(ctrl, false, 100));
-        assert!(tap.key(left_ctrl, true, 300));
-        assert!(!tap.key(ctrl, false, 350));
+        assert!(!tap.key(left_ctrl, true, 300));
+        assert!(tap.key(left_ctrl, false, 350));
         assert!(!tap.key(ctrl, true, 400), "third tap must not fire again");
         assert!(!tap.key(ctrl, false, 450));
-        assert!(!tap.key(ctrl, true, 1200), "too slow");
+        assert!(!tap.key(ctrl, true, 1200));
+        assert!(!tap.key(ctrl, false, 1250), "too slow");
     }
 
     #[test]
-    fn double_tap_ignores_chords() {
-        let (ctrl, c) = (0x11, 0x43);
-        let mut tap = DoubleTap::new(Modifier::Ctrl, 500);
-        tap.key(ctrl, true, 0);
-        tap.key(c, true, 10);
-        tap.key(c, false, 20);
-        tap.key(ctrl, false, 30);
-        assert!(!tap.key(ctrl, true, 100));
-        tap.key(ctrl, false, 120);
-        tap.key(c, true, 130);
-        assert!(!tap.key(ctrl, true, 140), "key in between cancels");
+    fn double_tap_rejects_chords_on_either_press() {
+        let (ctrl, c, other_ctrl) = (0xA2, 0x43, 0xA3);
+        for sequence in [
+            [ctrl, c, c, ctrl, ctrl, ctrl],
+            [ctrl, ctrl, ctrl, c, c, ctrl],
+            [ctrl, ctrl, c, c, ctrl, ctrl],
+            [ctrl, ctrl, ctrl, other_ctrl, ctrl, other_ctrl],
+            [c, ctrl, ctrl, ctrl, ctrl, c],
+        ] {
+            let mut tap = DoubleTap::new(Modifier::Ctrl, 500);
+            for (i, &key) in sequence.iter().enumerate() {
+                let down = sequence[..i]
+                    .iter()
+                    .filter(|&&k| k == key)
+                    .count()
+                    .is_multiple_of(2);
+                assert!(!tap.key(key, down, i as u32 * 10), "{sequence:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ignores_stray_releases_and_long_presses() {
+        let mut tap = DoubleTap::new(Modifier::Alt, 300);
+        for (down, time) in [
+            (false, 1),
+            (true, 2),
+            (false, 3),
+            (true, 4),
+            (false, 500),
+            (true, 550),
+            (false, 600),
+        ] {
+            assert!(!tap.key(0x12, down, time));
+        }
+    }
+
+    #[test]
+    fn double_tap_handles_wrapping_timestamps() {
+        let mut tap = DoubleTap::new(Modifier::Shift, 300);
+        assert!(!tap.key(0xA0, true, u32::MAX - 50));
+        assert!(!tap.key(0xA0, false, u32::MAX - 10));
+        assert!(!tap.key(0xA1, true, 5));
+        assert!(tap.key(0xA1, false, 30));
     }
 
     #[test]

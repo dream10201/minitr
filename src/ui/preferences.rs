@@ -147,6 +147,8 @@ impl Preferences {
         });
 
         let auto_start = autostart::is_enabled();
+        let notice = notice.or_else(|| auto_start.as_ref().err().map(|e| format!("自启动：{e:#}")));
+        let auto_start = auto_start.unwrap_or(false);
         let mut this = Self {
             next_id: entries.len() as u64,
             draft,
@@ -406,17 +408,27 @@ impl Preferences {
         {
             return self.set_status(format!("{error:#}"), true, cx);
         }
+        let changed = self.auto_start != self.auto_start_saved;
+        if changed && let Err(error) = autostart::set_enabled(self.auto_start) {
+            return self.set_status(format!("开机自启动设置失败：{error:#}"), true, cx);
+        }
         if let Err(error) = settings.save() {
+            if changed && let Err(rollback) = autostart::set_enabled(self.auto_start_saved) {
+                return self.set_status(
+                    format!("保存失败：{error}，恢复自启动失败：{rollback:#}"),
+                    true,
+                    cx,
+                );
+            }
             return self.set_status(format!("保存失败：{error}"), true, cx);
+        }
+        if config(cx).profiles != settings.profiles
+            || config(cx).foreign_language != settings.foreign_language
+        {
+            send(cx, Command::ClearResult);
         }
         router(cx).set_profiles(&settings.profiles);
         cx.set_global(Config(settings));
-        if self.auto_start != self.auto_start_saved {
-            if let Err(error) = autostart::set_enabled(self.auto_start) {
-                return self.set_status(format!("开机自启动设置失败：{error:#}"), true, cx);
-            }
-            self.auto_start_saved = self.auto_start;
-        }
         close(window, cx);
     }
 

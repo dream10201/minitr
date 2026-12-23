@@ -11,13 +11,49 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowRect, SW_HIDE, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+    GUITHREADINFO, GetClientRect, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
+    GetWindowRect, GetWindowThreadProcessId, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetWindowPos, ShowWindow,
 };
 use windows::core::BOOL;
 
-/// `HWND` is not `Send`, and the popup handle never leaves the UI thread; this keeps
-/// it plain data so it can be captured by UI callbacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    window: isize,
+    focus: isize,
+    pub pid: u32,
+}
+
+impl Target {
+    pub fn foreground() -> Option<Self> {
+        let window = unsafe { GetForegroundWindow() };
+        let pid = process_id(window)?;
+        if pid == std::process::id() {
+            return None;
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe { GetGUIThreadInfo(0, &mut info) }.ok()?;
+        (info.hwndActive == window).then_some(Self {
+            window: window.0 as isize,
+            focus: info.hwndFocus.0 as isize,
+            pid,
+        })
+    }
+
+    pub fn is_current(self) -> bool {
+        Self::foreground() == Some(self)
+    }
+}
+
+pub(super) fn process_id(hwnd: HWND) -> Option<u32> {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    (pid != 0).then_some(pid)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Handle(isize);
 
@@ -29,7 +65,7 @@ impl Handle {
         }
     }
 
-    fn hwnd(self) -> HWND {
+    pub(super) fn hwnd(self) -> HWND {
         HWND(self.0 as _)
     }
 

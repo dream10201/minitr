@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -8,13 +8,11 @@ use reqwest::Client;
 use crate::settings::Profile;
 use crate::translate::{self, Language, Translation};
 
-const PROBE_FIRST_DELAY: Duration = Duration::from_secs(60);
-const PROBE_MAX_DELAY: Duration = Duration::from_secs(60 * 60);
-const PROBE_CYCLE: Duration = Duration::from_secs(24 * 60 * 60);
+const RETRY_MIN: Duration = Duration::from_secs(60);
+const RETRY_MAX: Duration = Duration::from_secs(3600);
 const CACHE_SIZE: usize = 50;
+const MAX_ENTRY_BYTES: usize = 128 * 1024;
 
-/// Fails over between profiles in the user's order. A failing profile is benched
-/// until a background probe sees it answer again. Recent results are reused.
 pub struct Router {
     client: Client,
     state: Mutex<State>,
@@ -23,10 +21,42 @@ pub struct Router {
 #[derive(Default)]
 struct State {
     profiles: Arc<[Profile]>,
-    benched: HashSet<Profile>,
-    probing: HashSet<Profile>,
-    /// Most recent first.
-    cache: VecDeque<((String, Language), Translation)>,
+    retries: Vec<Option<Retry>>,
+    cache: VecDeque<(String, Language, Translation)>,
+}
+
+struct Retry {
+    after: Instant,
+    delay: Duration,
+}
+
+impl State {
+    fn candidates(&self, now: Instant) -> Vec<usize> {
+        let mut order: Vec<_> = (0..self.profiles.len()).collect();
+        order.sort_by_key(|&i| self.retries[i].as_ref().is_some_and(|r| r.after > now));
+        order
+    }
+
+    fn failed(&mut self, index: usize, now: Instant) {
+        let delay = self.retries[index]
+            .as_ref()
+            .map_or(RETRY_MIN, |r| (r.delay * 2).min(RETRY_MAX));
+        self.retries[index] = Some(Retry {
+            after: now + delay,
+            delay,
+        });
+    }
+
+    fn cached(&mut self, text: &str, language: Language) -> Option<Translation> {
+        let index = self
+            .cache
+            .iter()
+            .position(|(key, lang, _)| *lang == language && key == text)?;
+        let entry = self.cache.remove(index)?;
+        let translation = entry.2.clone();
+        self.cache.push_front(entry);
+        Some(translation)
+    }
 }
 
 impl Router {
@@ -44,118 +74,67 @@ impl Router {
     }
 
     pub fn set_profiles(&self, profiles: &[Profile]) {
-        let complete: Arc<[Profile]> = profiles
-            .iter()
-            .filter(|p| p.is_complete())
-            .cloned()
-            .collect();
+        let complete = profiles.iter().filter(|p| p.is_complete());
         let mut state = self.lock();
-        state.benched.retain(|p| complete.contains(p));
-        if state.profiles != complete {
-            state.cache.clear();
+        if complete.clone().eq(state.profiles.iter()) {
+            return;
         }
-        state.profiles = complete;
+        state.profiles = complete.cloned().collect();
+        state.cache.clear();
+        state.retries = (0..state.profiles.len()).map(|_| None).collect();
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Must run inside the Tokio runtime: failures spawn probe tasks on it.
     pub async fn translate(
-        self: &Arc<Self>,
+        &self,
         text: &str,
         language: Language,
         mut on_progress: impl FnMut(&str) + Send,
     ) -> Result<Translation> {
-        let key = (text.to_owned(), language);
-        let candidates: Vec<Profile> = {
+        let (profiles, candidates) = {
             let mut state = self.lock();
-            if let Some(index) = state.cache.iter().position(|(k, _)| *k == key) {
-                let entry = state.cache.remove(index).expect("index is in bounds");
-                let translation = entry.1.clone();
-                state.cache.push_front(entry);
+            if let Some(translation) = state.cached(text, language) {
                 return Ok(translation);
             }
-            let healthy: Vec<_> = state
-                .profiles
-                .iter()
-                .filter(|p| !state.benched.contains(p))
-                .cloned()
-                .collect();
-            // When everything is benched, still try them all rather than refuse.
-            if healthy.is_empty() {
-                state.profiles.to_vec()
-            } else {
-                healthy
-            }
+            (state.profiles.clone(), state.candidates(Instant::now()))
         };
-        if candidates.is_empty() {
-            bail!("没有可用的接口配置。");
-        }
-
         let mut last_error = None;
-        for profile in &candidates {
-            match translate::translate(&self.client, text, language, profile, &mut on_progress)
-                .await
-            {
+        for index in candidates {
+            let profile = &profiles[index];
+            let result =
+                translate::translate(&self.client, text, language, profile, &mut on_progress).await;
+            let mut state = self.lock();
+            if !Arc::ptr_eq(&profiles, &state.profiles) {
+                bail!("接口配置已更改，请重新翻译。");
+            }
+            match result {
                 Ok(translation) => {
-                    let mut state = self.lock();
-                    state.benched.remove(profile);
-                    state.cache.push_front((key, translation.clone()));
-                    state.cache.truncate(CACHE_SIZE);
+                    state.retries[index] = None;
+                    if text.len() + translation.text.len() <= MAX_ENTRY_BYTES {
+                        state
+                            .cache
+                            .push_front((text.to_owned(), language, translation.clone()));
+                        state.cache.truncate(CACHE_SIZE);
+                    }
                     return Ok(translation);
                 }
                 Err(error) => {
+                    state.failed(index, Instant::now());
+                    drop(state);
                     log::warn!("{} failed: {error:#}", profile.display_name());
                     on_progress("");
-                    self.bench(profile);
                     last_error = Some(error);
                 }
             }
         }
-        let error = last_error.expect("at least one candidate was tried");
-        Err(match candidates.len() {
-            1 => error,
-            n => anyhow!("{n} 个接口均不可用，最后错误：{error:#}"),
+        Err(match last_error {
+            None => anyhow!("没有可用的接口配置。"),
+            Some(error) if profiles.len() == 1 => error,
+            Some(error) => anyhow!("{} 个接口均不可用，最后错误：{error:#}", profiles.len()),
         })
-    }
-
-    fn bench(self: &Arc<Self>, profile: &Profile) {
-        let mut state = self.lock();
-        state.benched.insert(profile.clone());
-        if state.probing.insert(profile.clone()) {
-            tokio::spawn(Arc::clone(self).probe(profile.clone()));
-        }
-    }
-
-    /// Exponential backoff from one minute to one hour, restarting daily.
-    async fn probe(self: Arc<Self>, profile: Profile) {
-        let mut delay = PROBE_FIRST_DELAY;
-        let mut cycle_start = Instant::now();
-        loop {
-            tokio::time::sleep(delay).await;
-            {
-                let state = self.lock();
-                if !state.benched.contains(&profile) || !state.profiles.contains(&profile) {
-                    break;
-                }
-            }
-            if translate::translate(&self.client, "hi", Language::English, &profile, &mut |_| {})
-                .await
-                .is_ok()
-            {
-                self.lock().benched.remove(&profile);
-                break;
-            }
-            if cycle_start.elapsed() >= PROBE_CYCLE {
-                delay = PROBE_FIRST_DELAY;
-                cycle_start = Instant::now();
-            } else {
-                delay = (delay * 2).min(PROBE_MAX_DELAY);
-            }
-        }
-        self.lock().probing.remove(&profile);
     }
 }
 
@@ -278,6 +257,40 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("500"), "{error:#}");
+    }
+
+    #[test]
+    fn retries_in_priority_order_only_when_needed() {
+        let router = Router::new(Client::new(), &[profile("a"), profile("b"), profile("c")]);
+        let now = Instant::now();
+        let mut state = router.lock();
+        state.failed(0, now);
+        assert_eq!(state.candidates(now), [1, 2, 0]);
+        assert_eq!(state.candidates(now + RETRY_MIN), [0, 1, 2]);
+        state.failed(0, now + RETRY_MIN);
+        assert_eq!(state.candidates(now + RETRY_MIN * 2), [1, 2, 0]);
+        assert_eq!(state.candidates(now + RETRY_MIN * 3), [0, 1, 2]);
+    }
+
+    #[tokio::test]
+    async fn changed_profiles_discard_in_flight_results() {
+        let (url, _) = serve(
+            "200 OK",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"old\"}}]}\n\n",
+        )
+        .await;
+        let router = Router::new(
+            Client::builder().no_proxy().build().unwrap(),
+            &[profile(&url)],
+        );
+        let (broken, _) = serve("500 Internal Server Error", "changed").await;
+        let result = router
+            .translate("你好", Language::English, |_| {
+                router.set_profiles(&[profile(&broken)]);
+            })
+            .await;
+        assert!(result.is_err());
+        assert!(router.lock().cache.is_empty());
     }
 
     #[tokio::test]

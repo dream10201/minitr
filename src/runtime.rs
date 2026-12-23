@@ -3,6 +3,7 @@ use std::pin::Pin;
 use std::sync::LazyLock;
 use std::task::{Context, Poll};
 
+use anyhow::Result;
 use tokio::runtime::Runtime;
 use tokio::task::JoinHandle;
 
@@ -17,29 +18,42 @@ static RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
 });
 
 /// Runs `future` on the I/O runtime. Dropping the returned [`Job`] cancels it.
-pub fn spawn<F>(future: F) -> Job<F::Output>
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-{
+pub fn spawn<T: Send + 'static>(
+    future: impl Future<Output = Result<T>> + Send + 'static,
+) -> Job<T> {
     Job(RUNTIME.spawn(future))
 }
 
-pub struct Job<T>(JoinHandle<T>);
+pub struct Job<T>(JoinHandle<Result<T>>);
 
 impl<T> Future for Job<T> {
-    type Output = T;
+    type Output = Result<T>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        Pin::new(&mut self.0).poll(cx).map(|result| match result {
-            Ok(value) => value,
-            Err(error) => std::panic::resume_unwind(error.into_panic()),
-        })
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx).map(|result| result?)
     }
 }
 
 impl<T> Drop for Job<T> {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_is_reported_to_the_caller() {
+        let job = spawn::<()>(std::future::pending());
+        job.0.abort();
+        let error = job.await.unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<tokio::task::JoinError>()
+                .unwrap()
+                .is_cancelled()
+        );
     }
 }

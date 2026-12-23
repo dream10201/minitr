@@ -16,7 +16,7 @@ use gpui_kit::{
     WindowOptions, px, size,
 };
 
-use crate::platform::trigger;
+use crate::platform::{trigger, window::Target};
 use crate::router::Router;
 use crate::settings::Settings;
 use crate::update::{self, Pending};
@@ -28,10 +28,11 @@ use preferences::Preferences;
 /// Everything the tray, the global trigger and the windows ask the application to do.
 #[derive(Debug)]
 pub enum Command {
-    Summon,
+    Summon(Option<Target>),
     Show,
     OpenSettings,
     SettingsClosed,
+    ClearResult,
     Quit,
 }
 
@@ -154,9 +155,16 @@ struct Controller {
 impl Controller {
     fn handle(&mut self, command: Command, cx: &mut App) {
         match command {
-            Command::Summon => self.with_popup(cx, Popup::summon),
+            Command::Summon(target) => {
+                self.with_popup(cx, |popup, window, cx| popup.summon(target, window, cx))
+            }
             Command::Show => self.with_popup(cx, |popup, window, cx| popup.show(true, window, cx)),
             Command::OpenSettings => self.open_preferences(None, cx),
+            Command::ClearResult => {
+                if let Some((_, popup)) = &self.popup {
+                    popup.update(cx, Popup::clear_result);
+                }
+            }
             Command::SettingsClosed => {
                 self.preferences = None;
                 // A failure is already reported through the tray tooltip.
@@ -179,7 +187,7 @@ impl Controller {
         let interval = settings.double_press_interval().as_millis() as u32;
         let commands = cx.global::<Services>().commands.clone();
         let listener = trigger::listen(settings.hot_key, interval, move || {
-            let _ = commands.unbounded_send(Command::Summon);
+            let _ = commands.unbounded_send(Command::Summon(Target::foreground()));
         });
         if let Some(tray) = &self.tray {
             let tooltip = match &listener {

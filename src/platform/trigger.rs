@@ -1,20 +1,22 @@
-//! Global activation: a registered hotkey, or low-level hooks for gestures
-//! `RegisterHotKey` cannot express. Everything runs on the UI thread.
-
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
 
 use anyhow::{Context as _, Result};
-use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
     UnregisterHotKey,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetSystemMetrics, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLMHF_INJECTED,
-    MSLLHOOKSTRUCT, SM_CXDOUBLECLK, SM_CYDOUBLECLK, SetWindowsHookExW, UnhookWindowsHookEx,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    CallNextHookEx, GetMessageW, GetSystemMetrics, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
+    LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+    SM_CXDOUBLECLK, SM_CYDOUBLECLK, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WH_MOUSE_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_QUIT, WM_SYSKEYDOWN,
+    WM_SYSKEYUP,
 };
 
 use crate::hotkey::{DoubleClick, DoubleTap, Modifiers, Trigger};
@@ -27,6 +29,53 @@ enum Detector {
     Mouse(HHOOK, DoubleClick),
 }
 
+impl Detector {
+    fn install(trigger: Trigger, interval_ms: u32) -> Result<Self> {
+        let module = || unsafe { GetModuleHandleW(None) }.ok().map(Into::into);
+        unsafe {
+            Ok(match trigger {
+                Trigger::Chord(modifiers, key) => {
+                    RegisterHotKey(
+                        None,
+                        HOTKEY_ID,
+                        hotkey_modifiers(modifiers) | MOD_NOREPEAT,
+                        key.vk().into(),
+                    )
+                    .with_context(|| {
+                        format!("热键 {} 注册失败，可能被其他程序占用", trigger.label())
+                    })?;
+                    Self::HotKey
+                }
+                Trigger::DoubleTap(modifier) => {
+                    let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module(), 0)
+                        .with_context(|| format!("{} 监听安装失败", trigger.label()))?;
+                    Self::Keyboard(hook, DoubleTap::new(modifier, interval_ms))
+                }
+                Trigger::MiddleDoubleClick => {
+                    let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module(), 0)
+                        .context("鼠标中键双击监听安装失败")?;
+                    let slop = (
+                        GetSystemMetrics(SM_CXDOUBLECLK) / 2,
+                        GetSystemMetrics(SM_CYDOUBLECLK) / 2,
+                    );
+                    Self::Mouse(hook, DoubleClick::new(interval_ms, slop))
+                }
+            })
+        }
+    }
+}
+
+impl Drop for Detector {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = match self {
+                Self::HotKey => UnregisterHotKey(None, HOTKEY_ID),
+                Self::Keyboard(hook, _) | Self::Mouse(hook, _) => UnhookWindowsHookEx(*hook),
+            };
+        }
+    }
+}
+
 struct Active {
     detector: Detector,
     fire: Rc<dyn Fn()>,
@@ -36,69 +85,57 @@ thread_local! {
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
 }
 
-/// Keeps the trigger armed until dropped. Only one exists at a time.
-pub struct Listener(());
+pub struct Listener {
+    id: u32,
+    worker: Option<JoinHandle<()>>,
+}
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        let Some(active) = ACTIVE.take() else { return };
-        unsafe {
-            match active.detector {
-                Detector::HotKey => {
-                    drop(UnregisterHotKey(Some(super::message_window()), HOTKEY_ID))
-                }
-                Detector::Keyboard(hook, _) | Detector::Mouse(hook, _) => {
-                    drop(UnhookWindowsHookEx(hook))
-                }
-            }
+        if unsafe { PostThreadMessageW(self.id, WM_QUIT, WPARAM(0), LPARAM(0)) }.is_ok()
+            && let Some(worker) = self.worker.take()
+        {
+            let _ = worker.join();
         }
     }
 }
 
-pub fn listen(trigger: Trigger, interval_ms: u32, fire: impl Fn() + 'static) -> Result<Listener> {
-    debug_assert!(
-        ACTIVE.with_borrow(Option::is_none),
-        "previous listener still alive"
-    );
-    let detector = unsafe {
-        match trigger {
-            Trigger::Chord(modifiers, key) => {
-                RegisterHotKey(
-                    Some(super::message_window()),
-                    HOTKEY_ID,
-                    hotkey_modifiers(modifiers) | MOD_NOREPEAT,
-                    key.vk().into(),
-                )
-                .with_context(|| {
-                    format!("热键 {} 注册失败，可能被其他程序占用", trigger.label())
-                })?;
-                Detector::HotKey
+// Low-level hooks must pump messages even while another application stalls a clipboard read.
+pub fn listen(
+    trigger: Trigger,
+    interval_ms: u32,
+    fire: impl Fn() + Send + 'static,
+) -> Result<Listener> {
+    let (ready, started) = mpsc::sync_channel(1);
+    let worker = thread::Builder::new()
+        .name("minits-hotkey".into())
+        .spawn(move || unsafe {
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            let detector = match Detector::install(trigger, interval_ms) {
+                Ok(detector) => detector,
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                    return;
+                }
+            };
+            ACTIVE.set(Some(Active {
+                detector,
+                fire: Rc::new(fire),
+            }));
+            if ready.send(Ok(GetCurrentThreadId())).is_ok() {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    if msg.message == WM_HOTKEY && msg.wParam.0 == HOTKEY_ID as usize {
+                        feed(|detector| matches!(detector, Detector::HotKey));
+                    }
+                }
             }
-            Trigger::DoubleTap(modifier) => {
-                let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module(), 0)
-                    .with_context(|| format!("{} 监听安装失败", trigger.label()))?;
-                Detector::Keyboard(hook, DoubleTap::new(modifier, interval_ms))
-            }
-            Trigger::MiddleDoubleClick => {
-                let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module(), 0)
-                    .context("鼠标中键双击监听安装失败")?;
-                let slop = (
-                    GetSystemMetrics(SM_CXDOUBLECLK) / 2,
-                    GetSystemMetrics(SM_CYDOUBLECLK) / 2,
-                );
-                Detector::Mouse(hook, DoubleClick::new(interval_ms, slop))
-            }
-        }
-    };
-    ACTIVE.set(Some(Active {
-        detector,
-        fire: Rc::new(fire),
-    }));
-    Ok(Listener(()))
-}
-
-fn module() -> Option<HINSTANCE> {
-    unsafe { GetModuleHandleW(None) }.ok().map(Into::into)
+            drop(ACTIVE.take());
+        })?;
+    Ok(Listener {
+        id: started.recv()??,
+        worker: Some(worker),
+    })
 }
 
 fn hotkey_modifiers(modifiers: Modifiers) -> HOT_KEY_MODIFIERS {
@@ -113,7 +150,6 @@ fn hotkey_modifiers(modifiers: Modifiers) -> HOT_KEY_MODIFIERS {
     .fold(HOT_KEY_MODIFIERS(0), |acc, (_, flag)| acc | flag)
 }
 
-/// Runs the detector on the active listener and, outside the borrow, the callback.
 fn feed(detect: impl FnOnce(&mut Detector) -> bool) {
     let fire = ACTIVE.with_borrow_mut(|active| {
         let active = active.as_mut()?;
@@ -124,21 +160,6 @@ fn feed(detect: impl FnOnce(&mut Detector) -> bool) {
     }
 }
 
-/// Whether the double-tapped modifier is physically down, as last seen by the hook.
-pub fn tap_held() -> bool {
-    ACTIVE.with_borrow(|active| {
-        matches!(active, Some(Active { detector: Detector::Keyboard(_, tap), .. }) if tap.held())
-    })
-}
-
-pub(super) fn on_hotkey(id: i32) {
-    if id == HOTKEY_ID {
-        feed(|detector| matches!(detector, Detector::HotKey));
-    }
-}
-
-// Synthesized input is ignored: our own Ctrl+C and the framework's focus-stealing
-// Alt tap must not count as presses.
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };

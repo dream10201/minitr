@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows::core::w;
 
@@ -9,11 +11,19 @@ use windows::core::w;
 pub struct Instance(HANDLE);
 
 pub fn acquire(timeout: Duration) -> Option<Instance> {
-    let handle = unsafe { CreateMutexW(None, false, w!("MiniTranslation_SingleInstance")) }.ok()?;
+    let handle = unsafe { CreateMutexW(None, false, w!("MiniTranslation_SingleInstance")) }
+        .inspect_err(|error| log::error!("single-instance mutex failed: {error}"))
+        .ok()?;
     let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX);
     match unsafe { WaitForSingleObject(handle, millis) } {
         WAIT_OBJECT_0 | WAIT_ABANDONED => Some(Instance(handle)),
-        _ => {
+        status => {
+            if status != WAIT_TIMEOUT {
+                log::error!(
+                    "single-instance wait failed: {}",
+                    windows::core::Error::from_thread()
+                );
+            }
             unsafe { CloseHandle(handle).ok() };
             None
         }

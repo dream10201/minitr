@@ -1,6 +1,6 @@
 [package]
 name = "minits"
-version = "3.3.3"
+version = "3.4.0"
 edition = "2024"
 description = "Mini AI translator living in the Windows system tray"
 publish = false
@@ -25,6 +25,7 @@ futures = "0.3"
 raw-window-handle = "0.6"
 gpui-kit = { version = "0.11", default-features = false, features = ["component", "assets"] }
 tray-icon = { version = "0.26", default-features = false }
+windows-registry = "0.6"
 windows = { version = "0.62", features = [
     "Foundation_Collections",
     "Media_Core",
@@ -38,6 +39,7 @@ windows = { version = "0.62", features = [
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_Security_Authorization",
     "Win32_System_Registry",
     "Win32_System_Ole",
     "Win32_System_TaskScheduler",

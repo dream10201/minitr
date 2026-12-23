@@ -23,10 +23,22 @@ fn main() {
     {
         std::process::exit(update::install_here(std::path::Path::new(source)));
     }
+    if let [_, flag] = args.as_slice()
+        && matches!(flag.as_str(), "--enable-autostart" | "--disable-autostart")
+    {
+        if let Err(error) = platform::autostart::set_enabled(flag == "--enable-autostart") {
+            log::error!("autostart: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Generous wait: a freshly updated instance starts before the old one has exited.
     let Some(_instance) = platform::instance::acquire(std::time::Duration::from_secs(10)) else {
         return;
     };
+    if let Err(error) = platform::autostart::migrate() {
+        log::warn!("autostart migration failed: {error:#}");
+    }
     update::clean_up();
     ui::run();
 }

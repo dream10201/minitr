@@ -1,27 +1,117 @@
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use futures::FutureExt as _;
 use futures::channel::oneshot;
+use gpui_kit::BackgroundExecutor;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationTextPattern, UIA_TextPatternId,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_C, VK_INSERT};
+
+use super::{
+    clipboard::{self, Snapshot},
+    input,
+    window::{Handle, Target},
+};
+use crate::{hotkey::Trigger, settings::Capture};
+
+pub async fn capture(
+    target: Target,
+    owner: Option<Handle>,
+    seen: &Cell<u32>,
+    trigger: Trigger,
+    methods: Vec<Capture>,
+    executor: &BackgroundExecutor,
+) -> Option<String> {
+    let sleep = |ms| executor.timer(Duration::from_millis(ms));
+    for method in methods {
+        if !target.is_current() {
+            return None;
+        }
+        let text = match method {
+            Capture::Clipboard => clipboard::unseen_text(seen).unwrap_or_default(),
+            Capture::Automation => futures::select! {
+                text = selected_text().fuse() => text.unwrap_or_default(),
+                _ = sleep(300).fuse() => String::new(),
+            },
+            Capture::CtrlInsert | Capture::CtrlC => {
+                let Some(owner) = owner else { continue };
+                let vk = if method == Capture::CtrlC {
+                    VK_C
+                } else {
+                    VK_INSERT
+                };
+                if trigger.is_ctrl_chord(vk.0) {
+                    continue;
+                }
+                for _ in 0..20 {
+                    if !input::trigger_held(trigger) {
+                        break;
+                    }
+                    sleep(15).await;
+                }
+                if input::trigger_held(trigger) || !target.is_current() {
+                    break;
+                }
+                let Some(mut snapshot) = Snapshot::take(owner, target, seen) else {
+                    continue;
+                };
+                if !snapshot.send(trigger, vk) {
+                    break;
+                }
+                let mut copied = String::new();
+                for _ in 0..20 {
+                    sleep(15).await;
+                    if !target.is_current() {
+                        return None;
+                    }
+                    if let Some(value) = snapshot.copied_text() {
+                        copied = value;
+                        break;
+                    }
+                }
+                copied
+            }
+        };
+        if !text.trim().is_empty() {
+            return target.is_current().then_some(text);
+        }
+    }
+    target.is_current().then(String::new)
+}
 
 /// Reads the focused control's selection through UI Automation, without touching the
 /// clipboard. The target app can stall the call for seconds, so it runs on its own
 /// thread and the caller decides how long to wait.
-pub fn selected_text() -> oneshot::Receiver<String> {
+fn selected_text() -> oneshot::Receiver<String> {
     let (sender, receiver) = oneshot::channel();
-    std::thread::spawn(move || {
-        let text = unsafe {
-            let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-            let text = read().unwrap_or_default();
-            if initialized {
-                CoUninitialize();
-            }
-            text
-        };
-        let _ = sender.send(text);
-    });
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    if BUSY.swap(true, Ordering::Acquire) {
+        return receiver;
+    }
+    let worker = std::thread::Builder::new()
+        .name("minits-selection".into())
+        .spawn(move || {
+            let text = unsafe {
+                let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+                let text = read().unwrap_or_default();
+                if initialized {
+                    CoUninitialize();
+                }
+                text
+            };
+            BUSY.store(false, Ordering::Release);
+            let _ = sender.send(text);
+        });
+    if let Err(error) = worker {
+        BUSY.store(false, Ordering::Release);
+        log::warn!("selection unavailable: {error}");
+    }
     receiver
 }
 
@@ -37,6 +127,6 @@ unsafe fn read() -> windows::core::Result<String> {
         for index in 0..ranges.Length()? {
             text.push_str(&ranges.GetElement(index)?.GetText(-1)?.to_string());
         }
-        Ok(text.trim().to_owned())
+        Ok(text)
     }
 }

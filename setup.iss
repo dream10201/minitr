@@ -36,9 +36,6 @@ Source: "publish\MiniTranslation.exe"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\MiniTranslation"; Filename: "{app}\MiniTranslation.exe"
 
 [Run]
-; 开机自启动：登录触发的计划任务，与应用内开关同名同定义。
-; 不用 schtasks 创建，其默认设置在电池供电时不运行、且有 72 小时时限
-Filename: "powershell.exe"; Parameters: "-NoProfile -Command ""Register-ScheduledTask -TaskName 'MiniTranslation' -Force -Action (New-ScheduledTaskAction -Execute '{app}\MiniTranslation.exe') -Trigger (New-ScheduledTaskTrigger -AtLogOn) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan))"""; Flags: runhidden; Tasks: startup
 Filename: "{app}\MiniTranslation.exe"; Description: "启动 MiniTranslation"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
@@ -46,4 +43,15 @@ Type: filesandordirs; Name: "{localappdata}\MiniTranslation\update"
 Type: files; Name: "{app}\MiniTranslation.exe.old"
 
 [UninstallRun]
-Filename: "{sys}\schtasks.exe"; Parameters: "/delete /tn ""MiniTranslation"" /f"; Flags: runhidden; RunOnceId: "DelAutostartTask"
+Filename: "{app}\MiniTranslation.exe"; Parameters: "--disable-autostart"; Flags: runhidden; RunOnceId: "DelAutostartTask"
+
+[Code]
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ExitCode: Integer;
+begin
+  if (CurStep = ssPostInstall) and WizardIsTaskSelected('startup') then
+    if not ExecAsOriginalUser(ExpandConstant('{app}\MiniTranslation.exe'),
+      '--enable-autostart', '', SW_HIDE, ewWaitUntilTerminated, ExitCode) or (ExitCode <> 0) then
+      SuppressibleMsgBox('设置开机自启动失败，请检查 MiniTranslation 设置和 Windows 启动应用。', mbError, MB_OK, IDOK);
+end;

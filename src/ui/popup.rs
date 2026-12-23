@@ -1,9 +1,9 @@
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use futures::StreamExt as _;
 use futures::channel::mpsc;
-use futures::{FutureExt as _, StreamExt as _};
 use gpui_kit::assets::IconName as Lucide;
 use gpui_kit::base::SelectableText;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -21,15 +21,15 @@ use gpui_kit::{
 };
 
 use super::{Command, UpdateState, config, send};
-use crate::platform::clipboard::{self, Snapshot};
+use crate::hotkey::Trigger;
+use crate::platform::clipboard;
 use crate::platform::speech::Speaker;
-use crate::platform::window::Handle;
+use crate::platform::window::{Handle, Target};
 use crate::platform::{input, selection};
 use crate::runtime;
 use crate::settings::Capture;
 use crate::translate::{Language, Translation, is_mainly_chinese, normalize_input};
 use crate::update::Pending;
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_C, VK_INSERT};
 
 actions!(popup, [Hide, Speak]);
 
@@ -71,7 +71,7 @@ pub struct Popup {
     notice: Option<SharedString>,
     pinned: bool,
     visible: bool,
-    speaker: Speaker,
+    speaker: Option<Speaker>,
     speech: Option<Task<()>>,
     /// Clipboard sequence number already consumed, so showing the window only
     /// translates content that is new since.
@@ -98,7 +98,10 @@ impl Popup {
                     this.capture = None;
                     this.translate(window, cx);
                 }
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    this.capture = None;
+                    this.clear_result(cx);
+                }
                 _ => {}
             }),
             cx.observe_window_activation(window, |this, window, cx| {
@@ -136,7 +139,7 @@ impl Popup {
             notice: None,
             pinned: false,
             visible: false,
-            speaker: Speaker::new(),
+            speaker: None,
             speech: None,
             clipboard_seen: Rc::default(),
             measured: Rc::default(),
@@ -148,19 +151,29 @@ impl Popup {
     }
 
     /// The global trigger: toggles the window, grabbing the selection on the way in.
-    pub fn summon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn summon(&mut self, target: Option<Target>, window: &mut Window, cx: &mut Context<Self>) {
+        self.capture = None;
         let settings = config(cx);
         // Visible but behind another app: re-capture instead of hiding.
         if self.visible && self.handle.is_some_and(Handle::is_foreground) {
             self.hide(window, cx);
-        } else if settings.is_configured() && settings.captures().any(Capture::needs_target) {
-            self.capture(window, cx);
+        } else if let Some(target) = target
+            && settings.is_configured()
+            && settings.captures().any(Capture::needs_target)
+        {
+            if target.is_current() {
+                self.cancel_translation();
+                self.capture(target, window, cx);
+            }
         } else {
             self.show(true, window, cx);
         }
     }
 
     pub fn show(&mut self, translate_clipboard: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if translate_clipboard {
+            self.capture = None;
+        }
         let appearing = !self.visible;
         if let Some(handle) = self.handle {
             // Showing re-enters the framework, which may be borrowed here. An
@@ -205,15 +218,11 @@ impl Popup {
 
     pub fn hide(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.speech = None;
-        self.speaker.stop();
-        self.capture = None;
-        // A half-streamed translation is useless later; a finished one is kept so
-        // the same text shows instantly next time.
-        if matches!(self.phase, Phase::Translating) {
-            self.translation = None;
-            self.phase = Phase::Idle;
-            self.output = SharedString::default();
+        if let Some(speaker) = &self.speaker {
+            speaker.stop();
         }
+        self.capture = None;
+        self.cancel_translation();
         self.notice = None;
         self.visible = false;
         if let Some(handle) = self.handle {
@@ -227,93 +236,46 @@ impl Popup {
         if !settings.captures().any(|c| c == Capture::Clipboard) || !settings.is_configured() {
             return;
         }
-        let text = unseen_clipboard_text(&self.clipboard_seen);
-        if !text.is_empty() {
-            self.auto_translate(&text, window, cx);
+        if let Some(text) = clipboard::unseen_text(&self.clipboard_seen) {
+            self.auto_translate(text.trim(), window, cx);
         }
     }
 
-    /// Tries the enabled capture methods in the user's order until one yields text.
-    /// Those reading the app in front must finish before this window takes the focus.
-    fn capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        input::mask_modifier_release();
+    pub fn clear_result(&mut self, cx: &mut Context<Self>) {
+        self.translation = None;
+        self.phase = Phase::Idle;
+        self.output = SharedString::default();
+        self.source.clear();
+        self.speak_text = None;
+        self.notice = None;
+        cx.notify();
+    }
+
+    fn cancel_translation(&mut self) {
+        if matches!(self.phase, Phase::Translating) {
+            self.translation = None;
+            self.phase = Phase::Idle;
+            self.output = SharedString::default();
+        }
+    }
+
+    fn capture(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
         let settings = config(cx);
         let trigger = settings.hot_key;
-        let methods: Vec<Capture> = settings.captures().collect();
-        let last_target = methods.iter().rposition(|m| m.needs_target());
+        if matches!(trigger, Trigger::Chord(..)) {
+            input::mask_modifier_release();
+        }
+        let methods: Vec<_> = settings.captures().collect();
         let seen = self.clipboard_seen.clone();
+        let owner = self.handle;
         let executor = cx.background_executor().clone();
-        let sleep = move |ms| executor.timer(Duration::from_millis(ms));
-
         self.capture = Some(cx.spawn_in(window, async move |this, cx| {
-            let show = |cx: &mut gpui_kit::AsyncWindowContext| {
-                this.update_in(cx, |this, window, cx| this.show(false, window, cx))
-                    .is_ok()
-            };
-            // A simulated copy must not race the user still letting go of the trigger.
-            let released = async || {
-                for _ in 0..10 {
-                    if !input::trigger_held(trigger) {
-                        break;
-                    }
-                    sleep(30).await;
-                }
-            };
-            let mut shown = false;
-            let mut text = String::new();
-            for (index, &method) in methods.iter().enumerate() {
-                text = match method {
-                    Capture::Clipboard => unseen_clipboard_text(&seen),
-                    _ if shown => continue,
-                    Capture::Automation => futures::select! {
-                        text = selection::selected_text().fuse() => text.unwrap_or_default(),
-                        _ = sleep(300).fuse() => String::new(),
-                    },
-                    Capture::CtrlInsert | Capture::CtrlC => {
-                        released().await;
-                        let vk = if method == Capture::CtrlC {
-                            VK_C
-                        } else {
-                            VK_INSERT
-                        };
-                        // The last method may wait for slow apps; the window
-                        // appears meanwhile and a late copy still counts.
-                        let last = Some(index) == last_target;
-                        let lease = ClipboardLease::take(seen.clone());
-                        input::send_ctrl(vk);
-                        let mut copied = String::new();
-                        for attempt in 0..if last { 30 } else { 8 } {
-                            if lease.changed() {
-                                if let Some(text) = clipboard::text()
-                                    .map(|text| text.trim().to_owned())
-                                    .filter(|text| !text.is_empty())
-                                {
-                                    seen.set(clipboard::sequence_number());
-                                    copied = text;
-                                    break;
-                                }
-                            } else if attempt == 3 {
-                                released().await;
-                                input::send_ctrl(vk);
-                            }
-                            if last && attempt == 6 && !shown {
-                                shown = show(cx);
-                            }
-                            sleep(50).await;
-                        }
-                        copied
-                    }
-                };
-                if !text.is_empty() {
-                    break;
-                }
-            }
-            if !shown {
-                show(cx);
-            }
-            if !text.is_empty() {
+            if let Some(text) =
+                selection::capture(target, owner, &seen, trigger, methods, &executor).await
+            {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    this.auto_translate(&text, window, cx)
+                    this.show(false, window, cx);
+                    this.auto_translate(text.trim(), window, cx);
                 });
             }
         }));
@@ -328,25 +290,33 @@ impl Popup {
 
     /// Reuses the finished translation when the text has not changed.
     fn auto_translate(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_input(text, window, cx);
+        if text.is_empty() {
+            return;
+        }
+        let text = normalize_input(text);
+        self.set_input(&text, window, cx);
         if matches!(self.phase, Phase::Done)
-            && normalize_input(text) == self.source
+            && text == self.source
             && self.language == config(cx).foreign_language
         {
             cx.notify();
             return;
         }
-        self.translate(window, cx);
+        self.start_translation(text, cx);
     }
 
     fn translate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw = self.input.read(cx).value();
         let text = normalize_input(&raw);
-        if text.is_empty() || matches!(self.phase, Phase::Translating) && text == self.source {
-            return;
-        }
         if text != raw.as_ref() {
             self.set_input(&text, window, cx);
+        }
+        self.start_translation(text, cx);
+    }
+
+    fn start_translation(&mut self, text: String, cx: &mut Context<Self>) {
+        if text.is_empty() || matches!(self.phase, Phase::Translating) && text == self.source {
+            return;
         }
         if !config(cx).is_configured() {
             self.phase = Phase::Failed("请先配置翻译接口（API 地址 / Key / 模型）。".into());
@@ -364,21 +334,24 @@ impl Popup {
         self.notice = None;
 
         let router = super::router(cx);
-        let (progress, mut updates) = mpsc::unbounded::<String>();
+        let (mut progress, mut updates) = mpsc::channel::<String>(0);
         let job = runtime::spawn(async move {
+            let mut last = None;
             router
                 .translate(&text, language, move |partial: &str| {
-                    let _ = progress.unbounded_send(partial.to_owned());
+                    if partial.is_empty() {
+                        if last.take().is_some() {
+                            let _ = progress.try_send(String::new());
+                        }
+                    } else if last.is_none_or(|at: Instant| at.elapsed() >= PROGRESS_INTERVAL) {
+                        let _ = progress.try_send(partial.to_owned());
+                        last = Some(Instant::now());
+                    }
                 })
                 .await
         });
-        let executor = cx.background_executor().clone();
-        self.translation = Some(cx.spawn_in(window, async move |this, cx| {
-            // The sender lives inside the job, so the stream ends when the job does.
-            while let Some(mut partial) = updates.next().await {
-                while let Ok(newer) = updates.try_recv() {
-                    partial = newer;
-                }
+        self.translation = Some(cx.spawn(async move |this, cx| {
+            while let Some(partial) = updates.next().await {
                 let applied = this.update(cx, |this, cx| {
                     this.output = partial.into();
                     cx.notify();
@@ -386,7 +359,6 @@ impl Popup {
                 if applied.is_err() {
                     return;
                 }
-                executor.timer(PROGRESS_INTERVAL).await;
             }
             let result = job.await;
             let _ = this.update(cx, |this, cx| this.finish(result, cx));
@@ -407,16 +379,20 @@ impl Popup {
                     self.copy();
                 }
             }
-            Err(error) => self.phase = Phase::Failed(format!("翻译失败：{error:#}").into()),
+            Err(error) => {
+                self.output = SharedString::default();
+                self.phase = Phase::Failed(format!("翻译失败：{error:#}").into());
+            }
         }
         cx.notify();
     }
 
     fn copy(&mut self) {
-        if matches!(self.phase, Phase::Done) && clipboard::set_text(&self.output) {
-            // Our own write must not count as new clipboard content.
-            self.clipboard_seen.set(clipboard::sequence_number());
-            self.notice = Some("已复制".into());
+        if matches!(self.phase, Phase::Done) {
+            let copied = self.handle.is_some_and(|owner| {
+                clipboard::set_text(owner, &self.output, &self.clipboard_seen)
+            });
+            self.notice = Some(if copied { "已复制" } else { "复制失败" }.into());
         }
     }
 
@@ -435,7 +411,10 @@ impl Popup {
 
     fn speak(&mut self, cx: &mut Context<Self>) {
         let Some(text) = &self.speak_text else { return };
-        let speaking = self.speaker.speak(text, self.language.tag());
+        let speaking = self
+            .speaker
+            .get_or_insert_with(Speaker::new)
+            .speak(text, self.language.tag());
         self.speech = Some(cx.spawn(async move |_, _| {
             if let Err(error) = speaking.await {
                 log::warn!("speech failed: {error}");
@@ -614,48 +593,6 @@ impl Render for Popup {
     }
 }
 
-/// Clipboard text that arrived since it was last consumed, which it now is.
-fn unseen_clipboard_text(seen: &Cell<u32>) -> String {
-    let sequence = clipboard::sequence_number();
-    if seen.replace(sequence) == sequence {
-        return String::new();
-    }
-    clipboard::text().map_or_else(String::new, |text| text.trim().to_owned())
-}
-
 fn physical(logical: f32, window: &Window) -> i32 {
     (logical * window.scale_factor()).round() as i32
-}
-
-/// Holds the user's clipboard while a simulated copy borrows it and puts it back
-/// when dropped, including when the capture is cancelled midway.
-struct ClipboardLease {
-    backup: Option<Snapshot>,
-    sequence: u32,
-    seen: Rc<Cell<u32>>,
-}
-
-impl ClipboardLease {
-    fn take(seen: Rc<Cell<u32>>) -> Self {
-        Self {
-            backup: clipboard::snapshot(),
-            sequence: clipboard::sequence_number(),
-            seen,
-        }
-    }
-
-    fn changed(&self) -> bool {
-        clipboard::sequence_number() != self.sequence
-    }
-}
-
-impl Drop for ClipboardLease {
-    fn drop(&mut self) {
-        if self.changed()
-            && let Some(backup) = &self.backup
-            && backup.restore()
-        {
-            self.seen.set(clipboard::sequence_number());
-        }
-    }
 }

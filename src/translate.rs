@@ -11,6 +11,7 @@ use crate::settings::Profile;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADERS_TIMEOUT: Duration = Duration::from_secs(20);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 pub fn http_client() -> Client {
     Client::builder()
@@ -117,7 +118,14 @@ pub async fn translate(
         .map_err(describe)?;
     let status = response.status();
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
+        let mut bytes = Vec::new();
+        while bytes.len() < 1204 {
+            let Ok(Some(chunk)) = response.chunk().await else {
+                break;
+            };
+            bytes.extend_from_slice(&chunk[..chunk.len().min(1204 - bytes.len())]);
+        }
+        let body = String::from_utf8_lossy(&bytes);
         bail!(
             "接口返回 {}：{}",
             status.as_u16(),
@@ -163,14 +171,15 @@ fn describe(error: reqwest::Error) -> anyhow::Error {
 /// Chinese prose sprinkled with English terms is still Chinese.
 /// Kana marks Japanese, whose kanji would otherwise count as Chinese.
 pub fn is_mainly_chinese(text: &str) -> bool {
-    if text.chars().any(|c| matches!(c, '\u{3040}'..='\u{30FF}')) {
-        return false;
+    let (mut zh, mut en) = (0usize, 0usize);
+    for c in text.chars() {
+        match c {
+            '\u{3040}'..='\u{30FF}' => return false,
+            '\u{4E00}'..='\u{9FFF}' => zh += 1,
+            c if c.is_ascii_alphabetic() => en += 1,
+            _ => {}
+        }
     }
-    let (zh, en) = text.chars().fold((0usize, 0usize), |(zh, en), c| match c {
-        '\u{4E00}'..='\u{9FFF}' => (zh + 1, en),
-        c if c.is_ascii_alphabetic() => (zh, en + 1),
-        _ => (zh, en),
-    });
     zh > 0 && zh * 3 >= en
 }
 
@@ -179,24 +188,26 @@ pub fn normalize_input(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_blank = false;
     for line in raw.split('\n') {
-        let words: Vec<&str> = line
-            .split([' ', '\t', '\r'])
-            .filter(|w| !w.is_empty())
-            .collect();
-        if words.is_empty() {
+        let mut words = line.split([' ', '\t', '\r']).filter(|w| !w.is_empty());
+        let Some(first) = words.next() else {
             pending_blank = true;
             continue;
-        }
+        };
         if !out.is_empty() {
             out.push_str(if pending_blank { "\n\n" } else { "\n" });
         }
         pending_blank = false;
-        out.push_str(&words.join(" "));
+        out.push_str(first);
+        for word in words {
+            out.push(' ');
+            out.push_str(word);
+        }
     }
-    out.trim().to_owned()
+    out.truncate(out.trim_end().len());
+    out.drain(..out.len() - out.trim_start().len());
+    out
 }
 
-/// Prompt template of Tencent Hunyuan-MT, which general chat models follow just as well.
 /// Reasoning models served through some OpenAI-compatible gateways put their
 /// thinking inline as a leading `<think>…</think>` block.
 fn without_reasoning(content: &str) -> &str {
@@ -291,6 +302,7 @@ struct Message {
 /// body from servers ignoring `stream: true`.
 #[derive(Default)]
 struct ChatStream {
+    received: usize,
     pending: Vec<u8>,
     raw: Vec<u8>,
     content: String,
@@ -301,18 +313,32 @@ struct ChatStream {
 impl ChatStream {
     /// Returns whether the content grew.
     fn push(&mut self, bytes: &[u8]) -> Result<bool> {
+        if self.done {
+            return Ok(false);
+        }
+        self.received += bytes.len();
+        if self.received > MAX_RESPONSE_BYTES {
+            bail!("接口响应过大。");
+        }
         let before = self.content.len();
-        self.pending.extend_from_slice(bytes);
-        let buffer = std::mem::take(&mut self.pending);
-        let mut rest = buffer.as_slice();
-        while let Some(newline) = rest.iter().position(|&b| b == b'\n') {
-            self.line(&rest[..newline])?;
-            rest = &rest[newline + 1..];
+        for part in bytes.split_inclusive(|&b| b == b'\n') {
+            let Some(line) = part.strip_suffix(b"\n") else {
+                self.pending.extend_from_slice(part);
+                break;
+            };
+            if self.pending.is_empty() {
+                self.line(line)?;
+            } else {
+                let mut buffer = std::mem::take(&mut self.pending);
+                buffer.extend_from_slice(line);
+                self.line(&buffer)?;
+                buffer.clear();
+                self.pending = buffer;
+            }
             if self.done {
-                rest = &[];
+                break;
             }
         }
-        self.pending = rest.to_vec();
         Ok(self.content.len() != before)
     }
 
@@ -324,7 +350,10 @@ impl ChatStream {
             }
             return Ok(());
         };
-        self.sse = true;
+        if !self.sse {
+            self.raw = Vec::new();
+            self.sse = true;
+        }
         let data = data.trim_ascii();
         match data {
             b"" => {}
@@ -461,6 +490,26 @@ mod tests {
         assert_eq!(grew, 2);
         assert!(stream.done);
         assert_eq!(stream.finish().unwrap(), "你好");
+    }
+
+    #[test]
+    fn accepts_bytewise_utf8_and_a_final_line_without_newline() {
+        let mut stream = ChatStream::default();
+        let data = "data: {\"choices\":[{\"delta\":{\"content\":\"中文\"}}]}\r\n\r\ndata: [DONE]";
+        for byte in data.bytes() {
+            stream.push(&[byte]).unwrap();
+        }
+        assert_eq!(stream.finish().unwrap(), "中文");
+    }
+
+    #[test]
+    fn bounds_unterminated_responses() {
+        let mut stream = ChatStream {
+            received: MAX_RESPONSE_BYTES,
+            ..Default::default()
+        };
+        assert!(stream.push(b"x").is_err());
+        assert!(stream.pending.is_empty());
     }
 
     #[test]

@@ -1,36 +1,40 @@
-use std::thread::sleep;
-use std::time::Duration;
+use std::cell::Cell;
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-    GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+    CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    GetClipboardOwner, GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::CF_UNICODETEXT;
+use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
 
-/// Open clipboard; another process may hold it briefly, so opening retries.
+use super::input;
+use crate::hotkey::Trigger;
+
+use super::window::{Handle, Target, process_id};
+
+const MAX_BYTES: usize = 16 * 1024 * 1024;
+
 struct Session;
 
 impl Session {
-    fn open() -> Option<Self> {
-        for _ in 0..10 {
-            if unsafe { OpenClipboard(Some(super::message_window())) }.is_ok() {
-                return Some(Self);
-            }
-            sleep(Duration::from_millis(10));
-        }
-        None
+    fn open(owner: Option<Handle>) -> Option<Self> {
+        unsafe { OpenClipboard(owner.map(Handle::hwnd)) }.ok()?;
+        Some(Self)
     }
 
-    fn read(&self, format: u32) -> Option<Vec<u8>> {
+    fn read(&self, format: u32, limit: usize) -> Option<Vec<u8>> {
         let memory = HGLOBAL(unsafe { GetClipboardData(format) }.ok()?.0);
         unsafe {
             let size = GlobalSize(memory);
+            if size == 0 || size > limit {
+                return None;
+            }
             let data = GlobalLock(memory) as *const u8;
-            if size == 0 || data.is_null() {
+            if data.is_null() {
                 return None;
             }
             let bytes = std::slice::from_raw_parts(data, size).to_vec();
@@ -39,9 +43,24 @@ impl Session {
         }
     }
 
+    fn text(&self) -> Option<String> {
+        let bytes = self.read(CF_UNICODETEXT.0.into(), MAX_BYTES)?;
+        let units = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
+            .take_while(|&unit| unit != 0);
+        Some(
+            char::decode_utf16(units)
+                .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+                .collect(),
+        )
+    }
+
     fn write(&self, format: u32, bytes: &[u8]) -> bool {
         unsafe {
-            let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1)) else {
+            let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else {
                 return false;
             };
             let data = GlobalLock(memory) as *mut u8;
@@ -51,7 +70,6 @@ impl Session {
             }
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
             let _ = GlobalUnlock(memory);
-            // On success the system owns the memory.
             if SetClipboardData(format, Some(HANDLE(memory.0))).is_err() {
                 let _ = GlobalFree(Some(memory));
                 return false;
@@ -67,78 +85,114 @@ impl Drop for Session {
     }
 }
 
-/// Changes on every clipboard write, even when the content is identical.
-pub fn sequence_number() -> u32 {
+fn sequence_number() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
-pub fn text() -> Option<String> {
-    let bytes = Session::open()?.read(CF_UNICODETEXT.0.into())?;
-    Some(decode_utf16(&bytes))
+pub fn unseen_text(seen: &Cell<u32>) -> Option<String> {
+    if seen.get() == sequence_number() {
+        return None;
+    }
+    let session = Session::open(None)?;
+    let text = session.text()?;
+    seen.set(sequence_number());
+    Some(text)
 }
 
-pub fn set_text(text: &str) -> bool {
-    let Some(session) = Session::open() else {
-        return false;
-    };
+pub fn set_text(owner: Handle, text: &str, seen: &Cell<u32>) -> bool {
     let bytes: Vec<u8> = text
         .encode_utf16()
         .chain([0])
         .flat_map(u16::to_le_bytes)
         .collect();
-    unsafe { EmptyClipboard() }.is_ok() && session.write(CF_UNICODETEXT.0.into(), &bytes)
+    let Some(session) = Session::open(Some(owner)) else {
+        return false;
+    };
+    if unsafe { EmptyClipboard() }.is_err() || !session.write(CF_UNICODETEXT.0.into(), &bytes) {
+        return false;
+    }
+    seen.set(sequence_number());
+    true
 }
 
-fn decode_utf16(bytes: &[u8]) -> String {
-    let units: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&pair| u16::from_le_bytes(pair))
-        .take_while(|&unit| unit != 0)
-        .collect();
-    String::from_utf16_lossy(&units)
+pub struct Snapshot<'a> {
+    owner: Handle,
+    target: Target,
+    formats: Vec<(u32, Vec<u8>)>,
+    sequence: u32,
+    seen: &'a Cell<u32>,
+    pending: bool,
 }
 
-/// A copy of every memory-backed clipboard format.
-pub struct Snapshot(Vec<(u32, Vec<u8>)>);
-
-/// Formats whose handles are GDI objects or owner-drawn, not global memory.
-fn is_memory_format(format: u32) -> bool {
-    !matches!(
-        format,
-        2 | 3 | 9 | 14 | 0x80 | 0x82 | 0x83 | 0x8E | 0x200..=0x3FF
-    )
-}
-
-pub fn snapshot() -> Option<Snapshot> {
-    let session = Session::open()?;
-    let mut formats = Vec::new();
-    let mut format = 0;
-    loop {
-        format = unsafe { EnumClipboardFormats(format) };
-        if format == 0 {
-            break;
-        }
-        if is_memory_format(format)
-            && let Some(bytes) = session.read(format)
-        {
+impl<'a> Snapshot<'a> {
+    pub fn take(owner: Handle, target: Target, seen: &'a Cell<u32>) -> Option<Self> {
+        let session = Session::open(None)?;
+        let mut formats = Vec::new();
+        let mut remaining = MAX_BYTES;
+        let mut format = 0;
+        let mut bitmap = false;
+        loop {
+            format = unsafe { EnumClipboardFormats(format) };
+            match format {
+                0 => break,
+                // Windows synthesizes CF_BITMAP from a DIB.
+                2 => {
+                    bitmap = true;
+                    continue;
+                }
+                3 | 9 | 14 | 0x80 | 0x82 | 0x83 | 0x8E | 0x200..=0x3FF => return None,
+                _ => {}
+            }
+            let bytes = session.read(format, remaining)?;
+            remaining -= bytes.len();
             formats.push((format, bytes));
         }
+        if (bitmap && !formats.iter().any(|(format, _)| matches!(format, 8 | 17)))
+            || (formats.is_empty() && unsafe { CountClipboardFormats() } != 0)
+        {
+            return None;
+        }
+        Some(Self {
+            owner,
+            target,
+            formats,
+            sequence: sequence_number(),
+            seen,
+            pending: false,
+        })
     }
-    (!formats.is_empty()).then_some(Snapshot(formats))
+
+    pub fn send(&mut self, trigger: Trigger, vk: VIRTUAL_KEY) -> bool {
+        self.pending = self.sequence == sequence_number() && input::copy(self.target, trigger, vk);
+        self.pending
+    }
+
+    pub fn copied_text(&mut self) -> Option<String> {
+        if !self.pending || self.sequence == sequence_number() {
+            return None;
+        }
+        let session = Session::open(Some(self.owner))?;
+        self.pending = false;
+        if unsafe { GetClipboardOwner() }.ok().and_then(process_id) != Some(self.target.pid) {
+            return None;
+        }
+        let text = session.text().unwrap_or_default();
+        if unsafe { EmptyClipboard() }.is_err() {
+            log::warn!("could not restore clipboard");
+            return Some(text);
+        }
+        for (format, bytes) in &self.formats {
+            if !session.write(*format, bytes) {
+                log::warn!("could not restore clipboard format {format}");
+            }
+        }
+        self.seen.set(sequence_number());
+        Some(text)
+    }
 }
 
-impl Snapshot {
-    pub fn restore(&self) -> bool {
-        let Some(session) = Session::open() else {
-            return false;
-        };
-        if unsafe { EmptyClipboard() }.is_err() {
-            return false;
-        }
-        self.0.iter().fold(true, |ok, (format, bytes)| {
-            session.write(*format, bytes) && ok
-        })
+impl Drop for Snapshot<'_> {
+    fn drop(&mut self) {
+        let _ = self.copied_text();
     }
 }

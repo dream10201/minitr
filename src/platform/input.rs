@@ -1,12 +1,10 @@
-use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
-
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, SendInput,
     VIRTUAL_KEY, VK_CONTROL, VK_INSERT, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 
+use super::window::Target;
 use crate::hotkey::{Key, Modifiers, Trigger};
 
 fn is_down(vk: VIRTUAL_KEY) -> bool {
@@ -39,56 +37,51 @@ fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
     }
 }
 
-fn send(inputs: &[INPUT]) {
-    unsafe { SendInput(inputs, size_of::<INPUT>() as i32) };
+fn send(inputs: &[INPUT]) -> usize {
+    unsafe { SendInput(inputs, size_of::<INPUT>() as i32) as usize }
 }
 
-/// The foreground app only sees Alt/Win go down and up (the hotkey itself is
-/// swallowed) and would move focus to its menu bar; a Ctrl tap masks that.
 pub fn mask_modifier_release() {
-    if [VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(is_down) {
-        send(&[key(VK_CONTROL, false), key(VK_CONTROL, true)]);
-    }
-}
-
-/// Sends Ctrl+`vk`. Ctrl and the key go down in one batch, which no other input,
-/// a physical key release included, can interleave with; modifiers still held are
-/// released in it so the target does not see Ctrl+Alt+Insert or similar. Ctrl is
-/// released only a moment later, for input methods and apps that read the live key
-/// state while handling the key. Calls never overlap, so one cannot release Ctrl
-/// under another.
-pub fn send_ctrl(vk: VIRTUAL_KEY) {
-    const HOLD: Duration = Duration::from_millis(50);
-    static SENDING: Mutex<()> = Mutex::new(());
-    // On its own thread so that a cancelled capture cannot leave Ctrl held down.
-    std::thread::spawn(move || {
-        let _sending = SENDING.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut inputs: Vec<INPUT> = [VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
-            .into_iter()
-            .filter(|&vk| is_down(vk))
-            .map(|vk| key(vk, true))
-            .collect();
-        inputs.extend([key(VK_CONTROL, false), key(vk, false), key(vk, true)]);
-        send(&inputs);
-        std::thread::sleep(HOLD);
+    if !is_down(VK_CONTROL)
+        && [VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(is_down)
+        && send(&[key(VK_CONTROL, false), key(VK_CONTROL, true)]) == 1
+    {
         send(&[key(VK_CONTROL, true)]);
-    });
+    }
 }
 
-/// Whether the keys or button that fired `trigger` are still held.
 pub fn trigger_held(trigger: Trigger) -> bool {
-    match trigger {
-        Trigger::MiddleDoubleClick => is_down(VK_MBUTTON),
-        Trigger::Chord(_, key) => {
-            [VK_MENU, VK_CONTROL, VK_SHIFT].into_iter().any(is_down)
-                || is_down(VIRTUAL_KEY(key.vk()))
+    [VK_MENU, VK_CONTROL, VK_SHIFT, VK_LWIN, VK_RWIN]
+        .into_iter()
+        .any(is_down)
+        || match trigger {
+            Trigger::MiddleDoubleClick => is_down(VK_MBUTTON),
+            Trigger::Chord(_, key) => is_down(VIRTUAL_KEY(key.vk())),
+            Trigger::DoubleTap(_) => false,
         }
-        // The detector fires from inside the hook, before the press reaches the
-        // live key state.
-        Trigger::DoubleTap(_) => {
-            super::trigger::tap_held() || [VK_MENU, VK_CONTROL, VK_SHIFT].into_iter().any(is_down)
-        }
+}
+
+pub fn copy(target: Target, trigger: Trigger, vk: VIRTUAL_KEY) -> bool {
+    let inputs = [
+        key(VK_CONTROL, false),
+        key(vk, false),
+        key(vk, true),
+        key(VK_CONTROL, true),
+    ];
+    if trigger_held(trigger) || is_down(vk) || !target.is_current() {
+        return false;
     }
+    let sent = send(&inputs);
+    if sent != inputs.len() {
+        if sent == 2 {
+            send(&inputs[2..]);
+        } else if sent != 0 {
+            send(&inputs[3..]);
+        }
+        log::warn!("copy shortcut incomplete ({sent}/4)");
+        return false;
+    }
+    true
 }
 
 /// The chord being pressed, read from the UI thread's synchronized key state while
