@@ -11,7 +11,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationTextPattern, UIA_TextPatternId,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_C, VK_INSERT};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_INSERT;
 
 use super::{
     clipboard::{self, Snapshot},
@@ -29,6 +29,7 @@ pub async fn capture(
     executor: &BackgroundExecutor,
 ) -> Option<String> {
     let sleep = |ms| executor.timer(Duration::from_millis(ms));
+    let snapshot = || Snapshot::take(owner?, target, seen);
     for method in methods {
         if !target.is_current() {
             return None;
@@ -39,14 +40,17 @@ pub async fn capture(
                 text = selected_text().fuse() => text.unwrap_or_default(),
                 _ = sleep(300).fuse() => String::new(),
             },
-            Capture::CtrlInsert | Capture::CtrlC => {
-                let Some(owner) = owner else { continue };
-                let vk = if method == Capture::CtrlC {
-                    VK_C
-                } else {
-                    VK_INSERT
+            Capture::Copy => {
+                let Some(mut snapshot) = snapshot() else {
+                    continue;
                 };
-                if trigger.is_ctrl_chord(vk.0) {
+                if !snapshot.send(Target::copy_selection) {
+                    continue;
+                }
+                snapshot.copied_text().unwrap_or_default()
+            }
+            Capture::CtrlInsert => {
+                if trigger.is_ctrl_chord(VK_INSERT.0) {
                     continue;
                 }
                 for _ in 0..20 {
@@ -58,10 +62,10 @@ pub async fn capture(
                 if input::trigger_held(trigger) || !target.is_current() {
                     break;
                 }
-                let Some(mut snapshot) = Snapshot::take(owner, target, seen) else {
+                let Some(mut snapshot) = snapshot() else {
                     continue;
                 };
-                if !snapshot.send(trigger, vk) {
+                if !snapshot.send(|target| input::copy_with_insert(target, trigger)) {
                     break;
                 }
                 let mut copied = String::new();

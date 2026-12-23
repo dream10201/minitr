@@ -61,14 +61,14 @@ pub fn trigger_held(trigger: Trigger) -> bool {
         }
 }
 
-pub fn copy(target: Target, trigger: Trigger, vk: VIRTUAL_KEY) -> bool {
+pub fn copy_with_insert(target: Target, trigger: Trigger) -> bool {
     let inputs = [
         key(VK_CONTROL, false),
-        key(vk, false),
-        key(vk, true),
+        key(VK_INSERT, false),
+        key(VK_INSERT, true),
         key(VK_CONTROL, true),
     ];
-    if trigger_held(trigger) || is_down(vk) || !target.is_current() {
+    if trigger_held(trigger) || is_down(VK_INSERT) || !target.is_current() {
         return false;
     }
     let sent = send(&inputs);

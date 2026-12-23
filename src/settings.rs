@@ -61,7 +61,8 @@ pub fn local_data_dir() -> PathBuf {
 pub enum Capture {
     Automation,
     CtrlInsert,
-    CtrlC,
+    #[serde(rename = "ctrlC")]
+    Copy,
     Clipboard,
 }
 
@@ -69,7 +70,7 @@ impl Capture {
     pub const ALL: [Self; 4] = [
         Self::Automation,
         Self::CtrlInsert,
-        Self::CtrlC,
+        Self::Copy,
         Self::Clipboard,
     ];
 
@@ -77,7 +78,7 @@ impl Capture {
         match self {
             Self::Automation => "系统接口读取选区",
             Self::CtrlInsert => "模拟 Ctrl+Insert 复制选区",
-            Self::CtrlC => "模拟 Ctrl+C 复制选区",
+            Self::Copy => "向当前控件发送复制命令",
             Self::Clipboard => "读取剪贴板新内容",
         }
     }
@@ -113,7 +114,7 @@ fn capture_steps(value: &serde_json::Value) -> Vec<CaptureStep> {
                     method,
                     enabled: match method {
                         Capture::Automation | Capture::CtrlInsert => selection,
-                        Capture::CtrlC => false,
+                        Capture::Copy => false,
                         Capture::Clipboard => clipboard,
                     },
                 })
@@ -293,14 +294,31 @@ mod tests {
             order,
             [
                 Capture::Clipboard,
-                Capture::CtrlC,
+                Capture::Copy,
                 Capture::Automation,
                 Capture::CtrlInsert
             ]
         );
         assert_eq!(
             settings.captures().collect::<Vec<_>>(),
-            [Capture::Clipboard, Capture::CtrlC]
+            [Capture::Clipboard, Capture::Copy]
+        );
+    }
+
+    #[test]
+    fn double_ctrl_uses_the_copy_command_with_existing_settings() {
+        let settings = Settings::parse(
+            r#"{
+            "hotKey": "CtrlDouble",
+            "capture": [{"method": "ctrlC", "enabled": true}]
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(settings.hot_key.to_string(), "CtrlDouble");
+        assert!(settings.captures().eq([Capture::Copy]));
+        assert_eq!(
+            serde_json::to_value(settings).unwrap()["capture"][0]["method"],
+            "ctrlC"
         );
     }
 

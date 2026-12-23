@@ -648,7 +648,7 @@ impl Preferences {
                     .children(rows),
             )
             .child(div().text_xs().text_color(theme.muted_foreground).child(
-                "唤出时按顺序尝试已勾选的方式，取到文字即翻译；从托盘打开只读取剪贴板。Ctrl+C 在终端里没有选中文字时会中断正在运行的程序。",
+                "唤出时按顺序取词，取到文字即翻译。复制命令只对支持它的控件生效。从托盘打开只读取剪贴板。",
             ))
     }
 

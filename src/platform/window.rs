@@ -2,7 +2,7 @@
 //! placement API.
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAK, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
@@ -12,8 +12,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GUITHREADINFO, GetClientRect, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindowRect, GetWindowThreadProcessId, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-    SetWindowPos, ShowWindow,
+    GetWindowRect, GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SW_HIDE, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos, ShowWindow, WM_COPY,
 };
 use windows::core::BOOL;
 
@@ -45,6 +45,25 @@ impl Target {
 
     pub fn is_current(self) -> bool {
         Self::foreground() == Some(self)
+    }
+
+    pub(super) fn copy_selection(self) -> bool {
+        let focus = HWND(self.focus as _);
+        if focus.is_invalid() || process_id(focus) != Some(self.pid) || !self.is_current() {
+            return false;
+        }
+        unsafe {
+            SendMessageTimeoutW(
+                focus,
+                WM_COPY,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+                100,
+                None,
+            )
+            .0 != 0
+        }
     }
 }
 

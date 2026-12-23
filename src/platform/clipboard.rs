@@ -9,10 +9,6 @@ use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::CF_UNICODETEXT;
-use windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY;
-
-use super::input;
-use crate::hotkey::Trigger;
 
 use super::window::{Handle, Target, process_id};
 
@@ -24,6 +20,15 @@ impl Session {
     fn open(owner: Option<Handle>) -> Option<Self> {
         unsafe { OpenClipboard(owner.map(Handle::hwnd)) }.ok()?;
         Some(Self)
+    }
+
+    fn finish_write(self, owner: Handle, seen: &Cell<u32>) {
+        // Closing the clipboard can publish additional formats and advance its sequence.
+        drop(self);
+        let sequence = sequence_number();
+        if unsafe { GetClipboardOwner() }.ok() == Some(owner.hwnd()) {
+            seen.set(sequence);
+        }
     }
 
     fn read(&self, format: u32, limit: usize) -> Option<Vec<u8>> {
@@ -111,7 +116,7 @@ pub fn set_text(owner: Handle, text: &str, seen: &Cell<u32>) -> bool {
     if unsafe { EmptyClipboard() }.is_err() || !session.write(CF_UNICODETEXT.0.into(), &bytes) {
         return false;
     }
-    seen.set(sequence_number());
+    session.finish_write(owner, seen);
     true
 }
 
@@ -162,8 +167,8 @@ impl<'a> Snapshot<'a> {
         })
     }
 
-    pub fn send(&mut self, trigger: Trigger, vk: VIRTUAL_KEY) -> bool {
-        self.pending = self.sequence == sequence_number() && input::copy(self.target, trigger, vk);
+    pub fn send(&mut self, request: impl FnOnce(Target) -> bool) -> bool {
+        self.pending = self.sequence == sequence_number() && request(self.target);
         self.pending
     }
 
@@ -186,7 +191,7 @@ impl<'a> Snapshot<'a> {
                 log::warn!("could not restore clipboard format {format}");
             }
         }
-        self.seen.set(sequence_number());
+        session.finish_write(self.owner, self.seen);
         Some(text)
     }
 }
