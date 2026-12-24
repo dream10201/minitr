@@ -297,23 +297,45 @@ impl Modifier {
 pub struct DoubleTap {
     modifier: Modifier,
     interval_ms: u32,
+    was_down: fn(u32) -> bool,
     pressed: [u64; 4],
     started: Option<u32>,
     released: Option<u32>,
 }
 
 impl DoubleTap {
-    pub fn new(modifier: Modifier, interval_ms: u32) -> Self {
+    pub fn new(modifier: Modifier, interval_ms: u32, was_down: fn(u32) -> bool) -> Self {
         Self {
             modifier,
             interval_ms,
+            was_down,
             pressed: [0; 4],
             started: None,
             released: None,
         }
     }
 
+    fn reconcile_pressed(&mut self) {
+        // A desktop switch can hide key-up events. The hook runs before
+        // Windows updates the asynchronous state for the incoming key.
+        for (index, word) in self.pressed.iter_mut().enumerate() {
+            let mut pending = *word;
+            while pending != 0 {
+                let bit = pending.trailing_zeros();
+                pending &= pending - 1;
+                if !(self.was_down)(index as u32 * 64 + bit) {
+                    *word &= !(1 << bit);
+                    self.started = None;
+                    self.released = None;
+                }
+            }
+        }
+    }
+
     pub fn key(&mut self, vk: u32, down: bool, time: u32) -> bool {
+        if down && self.modifier.matches_vk(vk) && self.pressed != [0; 4] {
+            self.reconcile_pressed();
+        }
         let first = self.pressed == [0; 4];
         let Some(word) = self.pressed.get_mut(vk as usize / 64) else {
             return false;
@@ -459,7 +481,7 @@ mod tests {
     #[test]
     fn double_tap_fires_once_per_pair() {
         let (ctrl, left_ctrl) = (0x11, 0xA2);
-        let mut tap = DoubleTap::new(Modifier::Ctrl, 500);
+        let mut tap = DoubleTap::new(Modifier::Ctrl, 500, |_| true);
         assert!(!tap.key(ctrl, true, 0));
         assert!(!tap.key(ctrl, true, 30));
         assert!(!tap.key(ctrl, false, 100));
@@ -472,6 +494,35 @@ mod tests {
     }
 
     #[test]
+    fn double_tap_recovers_after_missed_key_up() {
+        for stale in [0x77, 0x5B, 0xA2, 0xA3] {
+            let mut tap = DoubleTap::new(Modifier::Ctrl, 500, |_| false);
+            assert!(!tap.key(stale, true, 0));
+            assert!(!tap.key(0xA2, true, 60_000));
+            assert!(!tap.key(0xA2, false, 60_030));
+            assert!(!tap.key(0xA3, true, 60_100));
+            assert!(tap.key(0xA3, false, 60_140));
+        }
+    }
+
+    #[test]
+    fn resync_preserves_held_keys_and_discards_incomplete_taps() {
+        let mut tap = DoubleTap::new(Modifier::Ctrl, 500, |vk| vk == 0x43);
+        assert!(!tap.key(0x43, true, 0));
+        assert!(!tap.key(0x5B, true, 10));
+        for time in [60_000, 60_100] {
+            assert!(!tap.key(0xA2, true, time));
+            assert!(!tap.key(0xA2, false, time + 30));
+        }
+        assert!(!tap.key(0x43, false, 60_150));
+        assert!(!tap.key(0xA2, true, 60_200));
+        assert!(!tap.key(0xA2, false, 60_230));
+        assert!(!tap.key(0xA2, true, 60_250));
+        assert!(!tap.key(0xA2, true, 60_300));
+        assert!(!tap.key(0xA2, false, 60_330));
+    }
+
+    #[test]
     fn double_tap_rejects_chords_on_either_press() {
         let (ctrl, c, other_ctrl) = (0xA2, 0x43, 0xA3);
         for sequence in [
@@ -481,7 +532,7 @@ mod tests {
             [ctrl, ctrl, ctrl, other_ctrl, ctrl, other_ctrl],
             [c, ctrl, ctrl, ctrl, ctrl, c],
         ] {
-            let mut tap = DoubleTap::new(Modifier::Ctrl, 500);
+            let mut tap = DoubleTap::new(Modifier::Ctrl, 500, |_| true);
             for (i, &key) in sequence.iter().enumerate() {
                 let down = sequence[..i]
                     .iter()
@@ -495,7 +546,7 @@ mod tests {
 
     #[test]
     fn ignores_stray_releases_and_long_presses() {
-        let mut tap = DoubleTap::new(Modifier::Alt, 300);
+        let mut tap = DoubleTap::new(Modifier::Alt, 300, |_| true);
         for (down, time) in [
             (false, 1),
             (true, 2),
@@ -511,7 +562,7 @@ mod tests {
 
     #[test]
     fn double_tap_handles_wrapping_timestamps() {
-        let mut tap = DoubleTap::new(Modifier::Shift, 300);
+        let mut tap = DoubleTap::new(Modifier::Shift, 300, |_| true);
         assert!(!tap.key(0xA0, true, u32::MAX - 50));
         assert!(!tap.key(0xA0, false, u32::MAX - 10));
         assert!(!tap.key(0xA1, true, 5));

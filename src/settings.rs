@@ -95,8 +95,7 @@ pub struct CaptureStep {
     pub enabled: bool,
 }
 
-/// Every method exactly once, in the stored order. Without a stored list the
-/// switches of earlier releases decide.
+/// Selection methods keep their stored order. The clipboard is a fallback.
 fn capture_steps(value: &serde_json::Value) -> Vec<CaptureStep> {
     let mut steps: Vec<CaptureStep> = match value.get("capture").and_then(|v| v.as_array()) {
         Some(items) => items
@@ -135,6 +134,7 @@ fn capture_steps(value: &serde_json::Value) -> Vec<CaptureStep> {
             });
         }
     }
+    steps.sort_by_key(|step| step.method == Capture::Clipboard);
     steps
 }
 
@@ -143,7 +143,7 @@ fn capture_steps(value: &serde_json::Value) -> Vec<CaptureStep> {
 pub struct Settings {
     /// Ordered by the user; earlier profiles are tried first.
     pub profiles: Vec<Profile>,
-    /// Ordered by the user; enabled methods are tried until one yields text.
+    /// Enabled selection methods are tried in order before the clipboard.
     #[serde(skip_deserializing)]
     pub capture: Vec<CaptureStep>,
     pub hot_key: Trigger,
@@ -293,16 +293,35 @@ mod tests {
         assert_eq!(
             order,
             [
-                Capture::Clipboard,
                 Capture::Copy,
                 Capture::Automation,
-                Capture::CtrlInsert
+                Capture::CtrlInsert,
+                Capture::Clipboard
             ]
         );
         assert_eq!(
             settings.captures().collect::<Vec<_>>(),
-            [Capture::Clipboard, Capture::Copy]
+            [Capture::Copy, Capture::Clipboard]
         );
+    }
+
+    #[test]
+    fn clipboard_is_a_fallback_without_reordering_enabled_selection_methods() {
+        let settings = Settings::parse(
+            r#"{ "capture": [
+            { "method": "clipboard", "enabled": true },
+            { "method": "ctrlInsert", "enabled": true },
+            { "method": "automation", "enabled": false },
+            { "method": "ctrlC", "enabled": true }
+        ] }"#,
+        )
+        .unwrap();
+        assert!(
+            settings
+                .captures()
+                .eq([Capture::CtrlInsert, Capture::Copy, Capture::Clipboard])
+        );
+        assert!(Settings::default().captures().eq([Capture::Clipboard]));
     }
 
     #[test]
@@ -338,7 +357,7 @@ mod tests {
             api_key: "sk".into(),
             model: "gpt-4o-mini".into(),
         });
-        settings.capture.swap(0, 3);
+        settings.capture.swap(0, 2);
         settings.capture[1].enabled = true;
         settings.save_to(&path).unwrap();
         assert_eq!(Settings::load_from(&path), settings);

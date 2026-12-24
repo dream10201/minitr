@@ -56,11 +56,18 @@ impl Log for FileLogger {
         if !self.enabled(record.metadata()) {
             return;
         }
+        let source = match (record.target(), record.file(), record.line()) {
+            ("", Some(file), Some(line)) => {
+                let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
+                format!("{name}:{line}")
+            }
+            (target, ..) => target.to_owned(),
+        };
         let line = format!(
             "{} {:<5} {}: {}\n",
             jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S"),
             record.level(),
-            record.target(),
+            source,
             record.args()
         );
         let mut file = self.file.lock().unwrap_or_else(PoisonError::into_inner);

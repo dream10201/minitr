@@ -7,7 +7,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use super::window::Target;
 use crate::hotkey::{Key, Modifiers, Trigger};
 
-fn is_down(vk: VIRTUAL_KEY) -> bool {
+pub(super) fn is_down(vk: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(vk.0.into()) as u16 & 0x8000 != 0 }
 }
 

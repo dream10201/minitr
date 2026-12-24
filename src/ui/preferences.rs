@@ -589,7 +589,8 @@ impl Preferences {
         } else {
             Some(from + 1)
         };
-        if let Some(to) = to.filter(|&to| to < self.draft.capture.len()) {
+        let clipboard = self.draft.capture.len() - 1;
+        if let Some(to) = to.filter(|&to| from < clipboard && to < clipboard) {
             self.draft.capture.swap(from, to);
             cx.notify();
         }
@@ -597,7 +598,7 @@ impl Preferences {
 
     fn render_capture(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let last = self.draft.capture.len() - 1;
+        let clipboard = self.draft.capture.len() - 1;
         let rows = self.draft.capture.iter().enumerate().map(|(index, step)| {
             let id = step.method as usize;
             let tool = |name: &'static str, icon: IconName, tip: &'static str| {
@@ -624,14 +625,14 @@ impl Preferences {
                 )
                 .child(
                     tool("capture-up", IconName::ChevronUp, "上移（优先尝试）")
-                        .disabled(index == 0)
+                        .disabled(index == 0 || index == clipboard)
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.move_capture(index, true, cx)),
                         ),
                 )
                 .child(
                     tool("capture-down", IconName::ChevronDown, "下移")
-                        .disabled(index == last)
+                        .disabled(index + 1 >= clipboard)
                         .on_click(
                             cx.listener(move |this, _, _, cx| this.move_capture(index, false, cx)),
                         ),
@@ -648,7 +649,7 @@ impl Preferences {
                     .children(rows),
             )
             .child(div().text_xs().text_color(theme.muted_foreground).child(
-                "唤出时按顺序取词，取到文字即翻译。复制命令只对支持它的控件生效。从托盘打开只读取剪贴板。",
+                "热键唤出时按顺序读取选区，未取到文字时才读取剪贴板新内容。从托盘打开只读取剪贴板。",
             ))
     }
 

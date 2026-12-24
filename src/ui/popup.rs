@@ -164,6 +164,8 @@ impl Popup {
             if target.is_current() {
                 self.cancel_translation();
                 self.capture(target, window, cx);
+            } else {
+                self.show(false, window, cx);
             }
         } else {
             self.show(true, window, cx);
@@ -270,13 +272,14 @@ impl Popup {
         let owner = self.handle;
         let executor = cx.background_executor().clone();
         self.capture = Some(cx.spawn_in(window, async move |this, cx| {
-            if let Some(text) =
-                selection::capture(target, owner, &seen, trigger, methods, &executor).await
-            {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.show(false, window, cx);
+            let text = selection::capture(target, owner, &seen, trigger, methods, &executor).await;
+            if let Err(error) = this.update_in(cx, |this, window, cx| {
+                this.show(false, window, cx);
+                if let Some(text) = text {
                     this.auto_translate(text.trim(), window, cx);
-                });
+                }
+            }) {
+                log::warn!("cannot show translator after selection capture: {error:#}");
             }
         }));
     }

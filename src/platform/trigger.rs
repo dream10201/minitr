@@ -9,7 +9,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
-    UnregisterHotKey,
+    UnregisterHotKey, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetMessageW, GetSystemMetrics, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
@@ -49,7 +49,10 @@ impl Detector {
                 Trigger::DoubleTap(modifier) => {
                     let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module(), 0)
                         .with_context(|| format!("{} 监听安装失败", trigger.label()))?;
-                    Self::Keyboard(hook, DoubleTap::new(modifier, interval_ms))
+                    let tap = DoubleTap::new(modifier, interval_ms, |vk| {
+                        super::input::is_down(VIRTUAL_KEY(vk as u16))
+                    });
+                    Self::Keyboard(hook, tap)
                 }
                 Trigger::MiddleDoubleClick => {
                     let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module(), 0)

@@ -16,7 +16,10 @@ use gpui_kit::{
     WindowOptions, px, size,
 };
 
-use crate::platform::{trigger, window::Target};
+use crate::platform::{
+    trigger,
+    window::{Handle, Target},
+};
 use crate::router::Router;
 use crate::settings::Settings;
 use crate::update::{self, Pending};
@@ -203,25 +206,36 @@ impl Controller {
     fn with_popup(
         &mut self,
         cx: &mut App,
-        action: impl FnOnce(&mut Popup, &mut gpui_kit::Window, &mut gpui_kit::Context<Popup>),
+        action: impl Fn(&mut Popup, &mut gpui_kit::Window, &mut gpui_kit::Context<Popup>),
     ) {
         if self.preferences.is_some() {
             self.focus_preferences(cx);
             return;
         }
-        let (window, popup) = match &self.popup {
-            Some(existing) => existing.clone(),
-            None => match open_popup(cx) {
-                Ok(created) => self.popup.insert(created).clone(),
-                Err(error) => {
-                    log::error!("cannot open the translator window: {error:#}");
-                    return;
+        let apply = |(handle, popup): &(AnyWindowHandle, Entity<Popup>), cx: &mut App| {
+            handle.update(cx, |_, window, cx| {
+                if !Handle::of(window).is_some_and(Handle::is_valid) {
+                    window.remove_window();
+                    anyhow::bail!("invalid translator window handle");
                 }
-            },
+                popup.update(cx, |popup, cx| action(popup, window, cx));
+                Ok(())
+            })?
         };
-        let _ = window.update(cx, |_, window, cx| {
-            popup.update(cx, |popup, cx| action(popup, window, cx))
-        });
+        if let Some(existing) = &self.popup {
+            match apply(existing, cx) {
+                Ok(()) => return,
+                Err(error) => log::warn!("reopening translator window: {error:#}"),
+            }
+            self.popup = None;
+        }
+        match open_popup(cx).and_then(|created| {
+            apply(&created, cx)?;
+            Ok(created)
+        }) {
+            Ok(created) => self.popup = Some(created),
+            Err(error) => log::error!("cannot open the translator window: {error:#}"),
+        }
     }
 
     fn open_preferences(&mut self, notice: Option<String>, cx: &mut App) {

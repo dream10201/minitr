@@ -88,6 +88,10 @@ impl Handle {
         HWND(self.0 as _)
     }
 
+    pub fn is_valid(self) -> bool {
+        process_id(self.hwnd()) == Some(std::process::id())
+    }
+
     pub fn show(self) {
         let _ = unsafe { ShowWindow(self.hwnd(), SW_SHOW) };
     }

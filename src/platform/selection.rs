@@ -40,46 +40,49 @@ pub async fn capture(
                 text = selected_text().fuse() => text.unwrap_or_default(),
                 _ = sleep(300).fuse() => String::new(),
             },
-            Capture::Copy => {
+            Capture::Copy | Capture::CtrlInsert => {
+                if method == Capture::CtrlInsert {
+                    if trigger.is_ctrl_chord(VK_INSERT.0) {
+                        continue;
+                    }
+                    for _ in 0..20 {
+                        if !input::trigger_held(trigger) {
+                            break;
+                        }
+                        sleep(15).await;
+                    }
+                    if !target.is_current() {
+                        return None;
+                    }
+                    if input::trigger_held(trigger) {
+                        continue;
+                    }
+                }
                 let Some(mut snapshot) = snapshot() else {
                     continue;
                 };
-                if !snapshot.send(Target::copy_selection) {
+                if !snapshot.send(|target| {
+                    if method == Capture::Copy {
+                        target.copy_selection()
+                    } else {
+                        input::copy_with_insert(target, trigger)
+                    }
+                }) {
                     continue;
                 }
-                snapshot.copied_text().unwrap_or_default()
-            }
-            Capture::CtrlInsert => {
-                if trigger.is_ctrl_chord(VK_INSERT.0) {
-                    continue;
-                }
+                // Some controls return from WM_COPY before publishing the selection.
+                let mut copied = snapshot.copied_text();
                 for _ in 0..20 {
-                    if !input::trigger_held(trigger) {
+                    if copied.is_some() {
                         break;
                     }
-                    sleep(15).await;
-                }
-                if input::trigger_held(trigger) || !target.is_current() {
-                    break;
-                }
-                let Some(mut snapshot) = snapshot() else {
-                    continue;
-                };
-                if !snapshot.send(|target| input::copy_with_insert(target, trigger)) {
-                    break;
-                }
-                let mut copied = String::new();
-                for _ in 0..20 {
                     sleep(15).await;
                     if !target.is_current() {
                         return None;
                     }
-                    if let Some(value) = snapshot.copied_text() {
-                        copied = value;
-                        break;
-                    }
+                    copied = snapshot.copied_text();
                 }
-                copied
+                copied.unwrap_or_default()
             }
         };
         if !text.trim().is_empty() {
