@@ -1,31 +1,36 @@
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context as _, Result};
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
-    UnregisterHotKey, VIRTUAL_KEY,
+    UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_MENU,
+    VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_SHIFT,
+};
+use windows::Win32::UI::Input::{
+    GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RAWKEYBOARD, RID_INPUT,
+    RIDEV_INPUTSINK, RIDEV_REMOVE, RIM_TYPEKEYBOARD, RegisterRawInputDevices,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, GetSystemMetrics, HHOOK, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
-    LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    SM_CXDOUBLECLK, SM_CYDOUBLECLK, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_QUIT, WM_SYSKEYDOWN,
-    WM_SYSKEYUP,
+    CallNextHookEx, CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetSystemMetrics, HHOOK, HWND_MESSAGE, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
+    PeekMessageW, PostThreadMessageW, RI_KEY_BREAK, RI_KEY_E0, SM_CXDOUBLECLK, SM_CYDOUBLECLK,
+    SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP, WM_HOTKEY, WM_INPUT,
+    WM_MBUTTONDOWN, WM_QUIT,
 };
+use windows::core::w;
 
 use crate::hotkey::{DoubleClick, DoubleTap, Modifiers, Trigger};
 
 const HOTKEY_ID: i32 = 0x3572;
+const MIDDLE_PRESS: u32 = WM_APP + 1;
 
 enum Detector {
     HotKey,
-    Keyboard(HHOOK, DoubleTap),
+    Keyboard(HWND, DoubleTap),
     Mouse(HHOOK, DoubleClick),
 }
 
@@ -47,12 +52,30 @@ impl Detector {
                     Self::HotKey
                 }
                 Trigger::DoubleTap(modifier) => {
-                    let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module(), 0)
-                        .with_context(|| format!("{} 监听安装失败", trigger.label()))?;
+                    let hwnd = CreateWindowExW(
+                        Default::default(),
+                        w!("STATIC"),
+                        None,
+                        Default::default(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        Some(HWND_MESSAGE),
+                        None,
+                        None,
+                        None,
+                    )
+                    .context("无法创建键盘消息窗口")?;
+                    if let Err(error) = register_keyboard(Some(hwnd)) {
+                        let _ = DestroyWindow(hwnd);
+                        return Err(error)
+                            .with_context(|| format!("{} 监听安装失败", trigger.label()));
+                    }
                     let tap = DoubleTap::new(modifier, interval_ms, |vk| {
                         super::input::is_down(VIRTUAL_KEY(vk as u16))
                     });
-                    Self::Keyboard(hook, tap)
+                    Self::Keyboard(hwnd, tap)
                 }
                 Trigger::MiddleDoubleClick => {
                     let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module(), 0)
@@ -73,19 +96,14 @@ impl Drop for Detector {
         unsafe {
             let _ = match self {
                 Self::HotKey => UnregisterHotKey(None, HOTKEY_ID),
-                Self::Keyboard(hook, _) | Self::Mouse(hook, _) => UnhookWindowsHookEx(*hook),
+                Self::Keyboard(hwnd, _) => {
+                    let _ = register_keyboard(None);
+                    DestroyWindow(*hwnd)
+                }
+                Self::Mouse(hook, _) => UnhookWindowsHookEx(*hook),
             };
         }
     }
-}
-
-struct Active {
-    detector: Detector,
-    fire: Rc<dyn Fn()>,
-}
-
-thread_local! {
-    static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
 }
 
 pub struct Listener {
@@ -115,25 +133,46 @@ pub fn listen(
         .spawn(move || unsafe {
             let mut msg = MSG::default();
             let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-            let detector = match Detector::install(trigger, interval_ms) {
+            let mut detector = match Detector::install(trigger, interval_ms) {
                 Ok(detector) => detector,
                 Err(error) => {
                     let _ = ready.send(Err(error));
                     return;
                 }
             };
-            ACTIVE.set(Some(Active {
-                detector,
-                fire: Rc::new(fire),
-            }));
-            if ready.send(Ok(GetCurrentThreadId())).is_ok() {
-                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                    if msg.message == WM_HOTKEY && msg.wParam.0 == HOTKEY_ID as usize {
-                        feed(|detector| matches!(detector, Detector::HotKey));
+            if ready.send(Ok(GetCurrentThreadId())).is_err() {
+                return;
+            }
+            loop {
+                match GetMessageW(&mut msg, None, 0, 0).0 {
+                    0 => break,
+                    -1 => {
+                        log::error!(
+                            "hotkey listener stopped: {}",
+                            windows::core::Error::from_thread()
+                        );
+                        break;
                     }
+                    _ => {}
+                }
+                let detected = match (&mut detector, msg.message) {
+                    (Detector::HotKey, WM_HOTKEY) => msg.wParam.0 == HOTKEY_ID as usize,
+                    (Detector::Keyboard(hwnd, tap), WM_INPUT) if *hwnd == msg.hwnd => {
+                        read_keyboard(msg.lParam).is_some_and(|key| raw_key(tap, key, msg.time))
+                    }
+                    (Detector::Mouse(_, click), MIDDLE_PRESS) => {
+                        click.press(msg.time, msg.wParam.0 as i32, msg.lParam.0 as i32)
+                    }
+                    _ => false,
+                };
+                if !msg.hwnd.is_invalid() {
+                    DispatchMessageW(&msg);
+                }
+                if detected {
+                    log::info!(target: "hotkey", "detected {trigger}");
+                    fire();
                 }
             }
-            drop(ACTIVE.take());
         })?;
     Ok(Listener {
         id: started.recv()??,
@@ -153,41 +192,150 @@ fn hotkey_modifiers(modifiers: Modifiers) -> HOT_KEY_MODIFIERS {
     .fold(HOT_KEY_MODIFIERS(0), |acc, (_, flag)| acc | flag)
 }
 
-fn feed(detect: impl FnOnce(&mut Detector) -> bool) {
-    let fire = ACTIVE.with_borrow_mut(|active| {
-        let active = active.as_mut()?;
-        detect(&mut active.detector).then(|| active.fire.clone())
-    });
-    if let Some(fire) = fire {
-        fire();
-    }
+fn register_keyboard(window: Option<HWND>) -> windows::core::Result<()> {
+    let device = RAWINPUTDEVICE {
+        usUsagePage: 0x01,
+        usUsage: 0x06,
+        dwFlags: if window.is_some() {
+            RIDEV_INPUTSINK
+        } else {
+            RIDEV_REMOVE
+        },
+        hwndTarget: window.unwrap_or_default(),
+    };
+    unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) }
 }
 
-unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 {
-        let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        let message = wparam.0 as u32;
-        let down = matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN);
-        let up = matches!(message, WM_KEYUP | WM_SYSKEYUP);
-        if (down || up) && !info.flags.contains(LLKHF_INJECTED) {
-            feed(|detector| match detector {
-                Detector::Keyboard(_, tap) => tap.key(info.vkCode, down, info.time),
-                _ => false,
-            });
-        }
+fn read_keyboard(param: LPARAM) -> Option<RAWKEYBOARD> {
+    let mut input = RAWINPUT::default();
+    let mut size = size_of::<RAWINPUT>() as u32;
+    let read = unsafe {
+        GetRawInputData(
+            HRAWINPUT(param.0 as _),
+            RID_INPUT,
+            Some((&raw mut input).cast()),
+            &mut size,
+            size_of::<RAWINPUTHEADER>() as u32,
+        )
+    };
+    if read == u32::MAX {
+        log::warn!(
+            "cannot read keyboard input: {}",
+            windows::core::Error::from_thread()
+        );
+        return None;
     }
-    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+    if input.header.dwType != RIM_TYPEKEYBOARD.0
+        || (read as usize) < size_of::<RAWINPUTHEADER>() + size_of::<RAWKEYBOARD>()
+    {
+        return None;
+    }
+    Some(unsafe { input.data.keyboard })
+}
+
+fn raw_key(tap: &mut DoubleTap, key: RAWKEYBOARD, time: u32) -> bool {
+    if key.VKey >= 0xff || key.MakeCode == 0xff {
+        return false;
+    }
+    let flags = u32::from(key.Flags);
+    let extended = flags & RI_KEY_E0 != 0;
+    let vk = match VIRTUAL_KEY(key.VKey) {
+        VK_CONTROL if extended => VK_RCONTROL,
+        VK_CONTROL => VK_LCONTROL,
+        VK_MENU if extended => VK_RMENU,
+        VK_MENU => VK_LMENU,
+        VK_SHIFT if key.MakeCode == 0x36 => VK_RSHIFT,
+        VK_SHIFT => VK_LSHIFT,
+        vk => vk,
+    };
+    tap.key(u32::from(vk.0), flags & RI_KEY_BREAK == 0, time)
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && wparam.0 as u32 == WM_MBUTTONDOWN {
         let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         if info.flags & LLMHF_INJECTED == 0 {
-            feed(|detector| match detector {
-                Detector::Mouse(_, click) => click.press(info.time, info.pt.x, info.pt.y),
-                _ => false,
-            });
+            let _ = unsafe {
+                PostThreadMessageW(
+                    GetCurrentThreadId(),
+                    MIDDLE_PRESS,
+                    WPARAM(info.pt.x as usize),
+                    LPARAM(info.pt.y as isize),
+                )
+            };
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hotkey::Modifier;
+    use windows::Win32::UI::Input::GetRegisteredRawInputDevices;
+
+    fn ctrl(flags: u32) -> RAWKEYBOARD {
+        RAWKEYBOARD {
+            VKey: VK_CONTROL.0,
+            MakeCode: 0x1d,
+            Flags: flags as u16,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn raw_ctrl_fires_on_second_release_only() {
+        let mut tap = DoubleTap::new(Modifier::Ctrl, 500, |_| true);
+        for flags in [0, RI_KEY_E0] {
+            assert!(!raw_key(&mut tap, ctrl(flags), 10));
+            assert!(!raw_key(&mut tap, ctrl(flags | RI_KEY_BREAK), 60));
+            assert!(!raw_key(&mut tap, ctrl(flags), 110));
+            assert!(raw_key(&mut tap, ctrl(flags | RI_KEY_BREAK), 160));
+        }
+    }
+
+    #[test]
+    fn raw_ctrl_rejects_overlapping_sides_and_shortcuts() {
+        let mut tap = DoubleTap::new(Modifier::Ctrl, 500, |_| true);
+        for other in [
+            ctrl(RI_KEY_E0),
+            RAWKEYBOARD {
+                VKey: 0x43,
+                ..Default::default()
+            },
+        ] {
+            let mut release = other;
+            release.Flags |= RI_KEY_BREAK as u16;
+            let keys = [
+                ctrl(0),
+                ctrl(RI_KEY_BREAK),
+                ctrl(0),
+                other,
+                release,
+                ctrl(RI_KEY_BREAK),
+            ];
+            for (i, key) in keys.into_iter().enumerate() {
+                assert!(!raw_key(&mut tap, key, i as u32 * 20));
+            }
+        }
+    }
+
+    #[test]
+    fn keyboard_registration_is_released_and_can_be_rearmed() {
+        let count = || {
+            let mut count = 0;
+            let result = unsafe {
+                GetRegisteredRawInputDevices(None, &mut count, size_of::<RAWINPUTDEVICE>() as u32)
+            };
+            assert_ne!(result, u32::MAX);
+            count
+        };
+        let before = count();
+        for _ in 0..2 {
+            let listener = listen(Trigger::DoubleTap(Modifier::Ctrl), 500, || {}).unwrap();
+            assert_eq!(count(), before + 1);
+            drop(listener);
+            assert_eq!(count(), before);
+        }
+    }
 }

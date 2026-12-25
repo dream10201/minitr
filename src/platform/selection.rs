@@ -35,7 +35,10 @@ pub async fn capture(
             return None;
         }
         let text = match method {
-            Capture::Clipboard => clipboard::unseen_text(seen).unwrap_or_default(),
+            Capture::Clipboard => futures::select! {
+                text = clipboard::unseen_text(seen, executor).fuse() => text.unwrap_or_default(),
+                _ = sleep(300).fuse() => String::new(),
+            },
             Capture::Automation => futures::select! {
                 text = selected_text().fuse() => text.unwrap_or_default(),
                 _ = sleep(300).fuse() => String::new(),

@@ -299,6 +299,7 @@ pub struct DoubleTap {
     interval_ms: u32,
     was_down: fn(u32) -> bool,
     pressed: [u64; 4],
+    last_modifier_down: u32,
     started: Option<u32>,
     released: Option<u32>,
 }
@@ -310,20 +311,24 @@ impl DoubleTap {
             interval_ms,
             was_down,
             pressed: [0; 4],
+            last_modifier_down: 0,
             started: None,
             released: None,
         }
     }
 
-    fn reconcile_pressed(&mut self) {
-        // A desktop switch can hide key-up events. The hook runs before
-        // Windows updates the asynchronous state for the incoming key.
+    fn reconcile_pressed(&mut self, incoming: u32, time: u32) {
+        // Raw Input may arrive after the current key is already marked down.
+        // A gap longer than key repeat distinguishes a missed release from repeats.
+        let repeating = time.wrapping_sub(self.last_modifier_down) <= 2_000;
+        self.last_modifier_down = time;
         for (index, word) in self.pressed.iter_mut().enumerate() {
             let mut pending = *word;
             while pending != 0 {
                 let bit = pending.trailing_zeros();
                 pending &= pending - 1;
-                if !(self.was_down)(index as u32 * 64 + bit) {
+                let vk = index as u32 * 64 + bit;
+                if (vk == incoming && !repeating) || !(self.was_down)(vk) {
                     *word &= !(1 << bit);
                     self.started = None;
                     self.released = None;
@@ -333,8 +338,8 @@ impl DoubleTap {
     }
 
     pub fn key(&mut self, vk: u32, down: bool, time: u32) -> bool {
-        if down && self.modifier.matches_vk(vk) && self.pressed != [0; 4] {
-            self.reconcile_pressed();
+        if down && self.modifier.matches_vk(vk) {
+            self.reconcile_pressed(vk, time);
         }
         let first = self.pressed == [0; 4];
         let Some(word) = self.pressed.get_mut(vk as usize / 64) else {
@@ -503,6 +508,28 @@ mod tests {
             assert!(!tap.key(0xA3, true, 60_100));
             assert!(tap.key(0xA3, false, 60_140));
         }
+    }
+
+    #[test]
+    fn double_tap_recovers_when_the_new_press_is_already_down() {
+        let ctrl = 0xA2;
+        let mut tap = DoubleTap::new(Modifier::Ctrl, 500, |_| true);
+        assert!(!tap.key(ctrl, true, 0));
+        assert!(!tap.key(ctrl, true, 60_000));
+        assert!(!tap.key(ctrl, false, 60_050));
+        assert!(!tap.key(ctrl, true, 60_100));
+        assert!(tap.key(ctrl, false, 60_150));
+    }
+
+    #[test]
+    fn long_key_repeat_does_not_restart_a_tap() {
+        let mut tap = DoubleTap::new(Modifier::Ctrl, 500, |_| true);
+        for time in [0, 1000, 1400, 1800, 2200, 2600] {
+            assert!(!tap.key(0xA2, true, time));
+        }
+        assert!(!tap.key(0xA2, false, 2650));
+        assert!(!tap.key(0xA2, true, 2700));
+        assert!(!tap.key(0xA2, false, 2750));
     }
 
     #[test]

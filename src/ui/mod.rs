@@ -34,7 +34,7 @@ pub enum Command {
     Summon(Option<Target>),
     Show,
     OpenSettings,
-    SettingsClosed,
+    WindowClosed(gpui_kit::WindowId),
     ClearResult,
     Quit,
 }
@@ -118,6 +118,8 @@ pub fn run() {
                 commands: commands.clone(),
             });
             cx.set_global(Config(settings));
+            cx.on_window_closed(|cx, id| send(cx, Command::WindowClosed(id)))
+                .detach();
             cx.set_global(UpdateState(
                 update::enabled().then(update::pending).flatten(),
             ));
@@ -168,10 +170,14 @@ impl Controller {
                     popup.update(cx, Popup::clear_result);
                 }
             }
-            Command::SettingsClosed => {
-                self.preferences = None;
-                // A failure is already reported through the tray tooltip.
-                let _ = self.arm(cx);
+            Command::WindowClosed(id) => {
+                if self
+                    .preferences
+                    .is_some_and(|window| window.window_id() == id)
+                {
+                    self.preferences = None;
+                    let _ = self.arm(cx);
+                }
             }
             Command::Quit => {
                 self.listener = None;
@@ -190,7 +196,12 @@ impl Controller {
         let interval = settings.double_press_interval().as_millis() as u32;
         let commands = cx.global::<Services>().commands.clone();
         let listener = trigger::listen(settings.hot_key, interval, move || {
-            let _ = commands.unbounded_send(Command::Summon(Target::foreground()));
+            if commands
+                .unbounded_send(Command::Summon(Target::foreground()))
+                .is_err()
+            {
+                log::error!("cannot deliver hotkey to UI");
+            }
         });
         if let Some(tray) = &self.tray {
             let tooltip = match &listener {
@@ -200,6 +211,7 @@ impl Controller {
             let _ = tray.set_tooltip(Some(tooltip));
         }
         self.listener = Some(listener.inspect_err(|error| log::error!("{error:#}"))?);
+        log::info!(target: "hotkey", "v{} listening for {} ({} ms)", env!("CARGO_PKG_VERSION"), settings.hot_key, interval);
         Ok(())
     }
 
@@ -246,6 +258,7 @@ impl Controller {
         // Recording a new trigger must not fire the current one; the popup would
         // also cover the dialog, being topmost.
         self.listener = None;
+        log::info!(target: "hotkey", "paused for settings");
         if let Some((window, popup)) = &self.popup {
             let _ = window.update(cx, |_, window, cx| {
                 popup.update(cx, |popup, cx| popup.hide(window, cx))

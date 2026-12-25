@@ -1,5 +1,6 @@
 use std::cell::Cell;
 
+use gpui_kit::BackgroundExecutor;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
@@ -94,13 +95,24 @@ fn sequence_number() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
-pub fn unseen_text(seen: &Cell<u32>) -> Option<String> {
-    if seen.get() == sequence_number() {
+pub async fn unseen_text(seen: &Cell<u32>, executor: &BackgroundExecutor) -> Option<String> {
+    let sequence = sequence_number();
+    if seen.get() == sequence {
         return None;
     }
-    let session = Session::open(None)?;
-    let text = session.text()?;
-    seen.set(sequence_number());
+    let (text, sequence) = executor
+        .spawn(async move {
+            let session = Session::open(None)?;
+            if sequence_number() != sequence {
+                return None;
+            }
+            Some((session.text()?, sequence_number()))
+        })
+        .await?;
+    if sequence_number() != sequence || seen.get() == sequence {
+        return None;
+    }
+    seen.set(sequence);
     Some(text)
 }
 

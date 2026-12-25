@@ -4,15 +4,17 @@
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAK, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
+    DWMWA_CLOAK, DWMWA_CLOAKED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
     MonitorFromWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GUITHREADINFO, GetClientRect, GetCursorPos, GetForegroundWindow, GetGUIThreadInfo,
-    GetWindowRect, GetWindowThreadProcessId, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SW_HIDE, SW_SHOW,
+    GUITHREADINFO, GetClassNameW, GetClientRect, GetCursorPos, GetForegroundWindow,
+    GetGUIThreadInfo, GetShellWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, SW_HIDE, SW_RESTORE, SW_SHOW,
     SWP_NOACTIVATE, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPos, ShowWindow, WM_COPY,
 };
 use windows::core::BOOL;
@@ -45,6 +47,14 @@ impl Target {
 
     pub fn is_current(self) -> bool {
         Self::foreground() == Some(self)
+    }
+
+    pub fn is_desktop(self) -> bool {
+        let hwnd = HWND(self.window as _);
+        let mut class = [0u16; 16];
+        let len = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+        hwnd == unsafe { GetShellWindow() }
+            || class[..len].iter().copied().eq("WorkerW".encode_utf16())
     }
 
     pub(super) fn copy_selection(self) -> bool {
@@ -93,7 +103,30 @@ impl Handle {
     }
 
     pub fn show(self) {
-        let _ = unsafe { ShowWindow(self.hwnd(), SW_SHOW) };
+        let hwnd = self.hwnd();
+        let mode = if unsafe { IsIconic(hwnd) }.as_bool() {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        let _ = unsafe { ShowWindow(hwnd, mode) };
+    }
+
+    pub fn is_shown(self) -> bool {
+        let hwnd = self.hwnd();
+        let mut cloaked = 0u32;
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return false;
+            }
+            let _ = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&raw mut cloaked).cast(),
+                size_of_val(&cloaked) as u32,
+            );
+        }
+        cloaked == 0
     }
 
     pub fn hide(self) {
@@ -154,7 +187,8 @@ impl Handle {
         let height = height + (outer.bottom - outer.top) - (client.bottom - client.top);
 
         let mut cursor = POINT::default();
-        let monitor = if near_cursor && unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+        let at_cursor = near_cursor && unsafe { GetCursorPos(&mut cursor) }.is_ok();
+        let monitor = if at_cursor {
             unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) }
         } else {
             unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) }
@@ -162,7 +196,7 @@ impl Handle {
         let Some(work) = work_area(monitor) else {
             return;
         };
-        let (x, y) = if near_cursor {
+        let (x, y) = if at_cursor {
             let below = cursor.y + GAP;
             let y = if below + height <= work.bottom {
                 below
@@ -170,6 +204,11 @@ impl Handle {
                 cursor.y - GAP - height
             };
             (cursor.x - width / 2, y)
+        } else if near_cursor {
+            (
+                work.left + (work.right - work.left - width) / 2,
+                work.top + (work.bottom - work.top - height) / 2,
+            )
         } else {
             (outer.left, outer.top)
         };

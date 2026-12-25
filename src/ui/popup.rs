@@ -109,7 +109,9 @@ impl Popup {
                     && this.visible
                     && !this.pinned
                     && config(cx).hide_on_focus_lost
+                    && !this.handle.is_some_and(Handle::is_foreground)
                 {
+                    log::info!(target: "hotkey", "hiding on focus loss");
                     this.hide(window, cx);
                 }
             }),
@@ -155,13 +157,20 @@ impl Popup {
         self.capture = None;
         let settings = config(cx);
         // Visible but behind another app: re-capture instead of hiding.
-        if self.visible && self.handle.is_some_and(Handle::is_foreground) {
+        if self.visible
+            && self
+                .handle
+                .is_some_and(|h| h.is_foreground() && h.is_shown())
+        {
+            log::info!(target: "hotkey", "hiding active popup");
             self.hide(window, cx);
         } else if let Some(target) = target
             && settings.is_configured()
             && settings.captures().any(Capture::needs_target)
+            && !target.is_desktop()
         {
             if target.is_current() {
+                log::info!(target: "hotkey", "reading selection");
                 self.cancel_translation();
                 self.capture(target, window, cx);
             } else {
@@ -176,7 +185,8 @@ impl Popup {
         if translate_clipboard {
             self.capture = None;
         }
-        let appearing = !self.visible;
+        let appearing = !self.visible || !self.handle.is_some_and(Handle::is_shown);
+        log::info!(target: "hotkey", "show popup (appearing={appearing})");
         if let Some(handle) = self.handle {
             // Showing re-enters the framework, which may be borrowed here. An
             // appearing window stays cloaked until it sits at the cursor.
@@ -189,9 +199,7 @@ impl Popup {
             .detach();
         }
         window.activate_window();
-        if let Some(handle) = self.handle
-            && appearing
-        {
+        if let Some(handle) = self.handle {
             // Queued behind the activation, which applies the framework's own
             // initial placement the first time.
             let (width, measured) = self.measured.get();
@@ -202,8 +210,11 @@ impl Popup {
                 physical(MIN_HEIGHT, window)
             };
             cx.spawn(async move |_, _| {
-                handle.fit(width, height, true);
-                handle.cloak(false);
+                if appearing {
+                    handle.fit(width, height, true);
+                    handle.cloak(false);
+                }
+                log::info!(target: "hotkey", "popup visible={} foreground={}", handle.is_shown(), handle.is_foreground());
             })
             .detach();
         }
@@ -238,9 +249,15 @@ impl Popup {
         if !settings.captures().any(|c| c == Capture::Clipboard) || !settings.is_configured() {
             return;
         }
-        if let Some(text) = clipboard::unseen_text(&self.clipboard_seen) {
-            self.auto_translate(text.trim(), window, cx);
-        }
+        let seen = self.clipboard_seen.clone();
+        let executor = cx.background_executor().clone();
+        self.capture = Some(cx.spawn_in(window, async move |this, cx| {
+            if let Some(text) = clipboard::unseen_text(&seen, &executor).await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.auto_translate(text.trim(), window, cx);
+                });
+            }
+        }));
     }
 
     pub fn clear_result(&mut self, cx: &mut Context<Self>) {

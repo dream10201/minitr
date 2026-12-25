@@ -7,8 +7,6 @@ use log::{Level, LevelFilter, Log, Metadata, Record};
 
 const MAX_BYTES: u64 = 1 << 20;
 
-/// Sends warnings, errors and panics to `minits.log` in the local data directory,
-/// keeping one rotated predecessor.
 pub fn init() {
     let dir = crate::settings::local_data_dir();
     let _ = fs::create_dir_all(&dir);
@@ -17,7 +15,7 @@ pub fn init() {
         file: Mutex::new(None),
     };
     if log::set_boxed_logger(Box::new(logger)).is_ok() {
-        log::set_max_level(LevelFilter::Warn);
+        log::set_max_level(LevelFilter::Info);
     }
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -50,6 +48,7 @@ impl FileLogger {
 impl Log for FileLogger {
     fn enabled(&self, metadata: &Metadata) -> bool {
         metadata.level() <= Level::Warn
+            || (metadata.level() == Level::Info && metadata.target() == "hotkey")
     }
 
     fn log(&self, record: &Record) {

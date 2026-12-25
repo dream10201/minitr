@@ -128,7 +128,7 @@ impl Preferences {
             )
         });
 
-        let mut subscriptions: Vec<Subscription> = [&url, &key, &model]
+        let subscriptions: Vec<Subscription> = [&url, &key, &model]
             .into_iter()
             .map(|field| {
                 cx.subscribe(field, |this, _, event, cx| {
@@ -138,7 +138,6 @@ impl Preferences {
                 })
             })
             .collect();
-        subscriptions.push(cx.on_release(|_, cx| send(cx, Command::SettingsClosed)));
         // Letting the system destroy the window first leaves the framework's own
         // teardown working on a dead handle.
         window.on_window_should_close(cx, |window, cx| {
